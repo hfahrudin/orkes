@@ -11,12 +11,18 @@ from orkes.graph.schema import NodePoolItem, TracesSchema
 from orkes.shared.schema import to_dict, to_json
 from orkes.graph.unit import _EndNode, _StartNode, AggregationNode
 from orkes.visualizer.generator import TraceInspector
-from orkes.shared.context import trace_var, edge_id_var, edge_trace_var
+from orkes.shared.context import trace_var, edge_id_var, edge_trace_var, run_var
 
 logger = logging.getLogger("orkes")
 
 # Cap on a run's `error` text (message plus traceback), in bytes.
 MAX_ERROR_BYTES = 8 * 1024
+
+
+class _RunStopped(Exception):
+    """Raised at a node boundary to unwind a stopped run. Only runner frames
+    sit between where it's raised and where it's caught, so user code never
+    sees it."""
 
 
 def _snapshot(state: Dict) -> Dict:
@@ -128,6 +134,14 @@ class GraphRunner:
         self._edge_passes: Dict[str, int] = {}
         self._failed_node: Optional[str] = None
         self.trace_sinks = list(trace_sinks or [])
+        # Run control (orkes.pilot). `status` is IDLE until the first run.
+        self.status = "IDLE"
+        self.stop_reason = None
+        self.stop_source: Optional[str] = None
+        self._stop_request = None
+        # "node:<name>" / "gate:<name>" of what is running now, so a stop
+        # request can record where it came from.
+        self._active_source: Optional[str] = None
         self._running = False
         self.has_async_components = self._compute_has_async_components(nodes_pool)
 
@@ -153,24 +167,57 @@ class GraphRunner:
         self._edge_passes = {}
         self._pending_branch_results = None
         self._failed_node = None
+        self.status = "RUNNING"
+        self.stop_reason = None
+        self.stop_source = None
+        self._stop_request = None
+        self._active_source = None
         # Copy so the caller's dict isn't modified in place.
         self.graph_state = dict(invoke_state)
         if self.traced:
             self.trace = self._new_trace()
             self.trace.start_time = time.time()
 
-    def _end_run(self, error: Optional[BaseException]) -> None:
+    def _end_run(self, status: str, error: Optional[BaseException] = None) -> None:
         """Records the final status, state, error and elapsed time of a traced run."""
         self.trace.final_state = _snapshot(self.graph_state)
-        if error is None:
-            self.trace.status = "FINISHED"
-        else:
-            self.trace.status = "FAILED"
+        self.trace.status = status
+        if status == "FAILED":
             self.trace.error = _format_error_with_traceback(error)
             self.trace.failed_node = self._failed_node
+        elif status == "STOPPED":
+            self.trace.stop_reason = self.stop_reason
+            self.trace.stop_source = self.stop_source
         self.trace.elapsed_time = time.time() - self.trace.start_time
         if self.auto_save_trace:
             self.save_run_trace()
+
+    def _request_stop(self, reason, source: Optional[str]) -> None:
+        """Asks the run to stop at the next node boundary. The first request
+        wins; does nothing unless the run is in progress."""
+        if self.status != "RUNNING" or self._stop_request is not None:
+            return
+        self._stop_request = (reason, source)
+        self.stop_reason, self.stop_source = reason, source
+
+    def _traverse_to_status(self, start_edge) -> str:
+        """Traverses from `start_edge` and returns how the run ended:
+        "FINISHED" or "STOPPED". Errors propagate."""
+        try:
+            self.traverse_graph(start_edge, self.graph_state.copy())
+        except _RunStopped:
+            return "STOPPED"
+        # A stop requested by the last node before END has no boundary left
+        # to take effect at; it still ends the run as STOPPED.
+        return "STOPPED" if self._stop_request is not None else "FINISHED"
+
+    async def _atraverse_to_status(self, start_edge) -> str:
+        """Async counterpart to `_traverse_to_status`."""
+        try:
+            await self.atraverse_graph(start_edge, self.graph_state.copy())
+        except _RunStopped:
+            return "STOPPED"
+        return "STOPPED" if self._stop_request is not None else "FINISHED"
 
     def _notify_sinks(self, method: str, *args) -> None:
         """Calls `method` on every trace sink. A failing sink is logged and
@@ -306,22 +353,26 @@ class GraphRunner:
             self._start_run(invoke_state)
             start_edge = self.nodes_pool['START'].edge
 
-            if not self.traced:
-                self.traverse_graph(start_edge, self.graph_state.copy())
-                return self.graph_state
-
-            self._notify_sinks("on_run_start", self.trace)
-            token = trace_var.set(self.trace)
-            error = None
+            if self.traced:
+                self._notify_sinks("on_run_start", self.trace)
+                token = trace_var.set(self.trace)
+            run_token = run_var.set(self)
+            status, error = "FAILED", None
             try:
-                self.traverse_graph(start_edge, self.graph_state.copy())
+                status = self._traverse_to_status(start_edge)
             except BaseException as e:
                 error = e
                 raise
             finally:
-                trace_var.reset(token)
-                self._end_run(error)
-                self._notify_sinks("on_run_end", self.trace)
+                run_var.reset(run_token)
+                self.status = status
+                if status != "STOPPED":
+                    # A stop request followed by an error: the run failed, not stopped.
+                    self.stop_reason = self.stop_source = None
+                if self.traced:
+                    trace_var.reset(token)
+                    self._end_run(status, error)
+                    self._notify_sinks("on_run_end", self.trace)
 
             return self.graph_state
         finally:
@@ -358,22 +409,26 @@ class GraphRunner:
             self._start_run(invoke_state)
             start_edge = self.nodes_pool['START'].edge
 
-            if not self.traced:
-                await self.atraverse_graph(start_edge, self.graph_state.copy())
-                return self.graph_state
-
-            self._notify_sinks("on_run_start", self.trace)
-            token = trace_var.set(self.trace)
-            error = None
+            if self.traced:
+                self._notify_sinks("on_run_start", self.trace)
+                token = trace_var.set(self.trace)
+            run_token = run_var.set(self)
+            status, error = "FAILED", None
             try:
-                await self.atraverse_graph(start_edge, self.graph_state.copy())
+                status = await self._atraverse_to_status(start_edge)
             except BaseException as e:
                 error = e
                 raise
             finally:
-                trace_var.reset(token)
-                self._end_run(error)
-                if self.trace_sinks:
+                run_var.reset(run_token)
+                self.status = status
+                if status != "STOPPED":
+                    # A stop request followed by an error: the run failed, not stopped.
+                    self.stop_reason = self.stop_source = None
+                if self.traced:
+                    trace_var.reset(token)
+                    self._end_run(status, error)
+                if self.traced and self.trace_sinks:
                     import asyncio  # imported here: keeps `import orkes.graph` light
 
                     # A sink may wait briefly to finish sending; keep that off the event loop.
@@ -405,6 +460,7 @@ class GraphRunner:
         results are handed off via `self._pending_branch_results` rather
         than a direct argument.
         """
+        self._active_source = f"node:{node.name}"
         if isinstance(node, AggregationNode):
             # Empty when the node is reached without going through its fork
             # (e.g. a loop back into it).
@@ -450,6 +506,7 @@ class GraphRunner:
         """Async counterpart to `_execute_node` -- awaits `node.aexecute(...)`,
         which itself handles sync and async node functions uniformly.
         """
+        self._active_source = f"node:{node.name}"
         if isinstance(node, AggregationNode):
             branch_results = self._pending_branch_results or {}
             self._pending_branch_results = None
@@ -497,6 +554,10 @@ class GraphRunner:
         """
         while True:
             current_node = current_edge.from_node.node
+            # Checked before the branch-end return, so a stop in a branch's
+            # last node still keeps the remaining sibling branches from running.
+            if self._stop_request is not None:
+                raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
                 return
 
@@ -527,6 +588,7 @@ class GraphRunner:
 
                         gate_function = current_edge.gate_function
                         condition = current_edge.condition
+                        self._active_source = f"gate:{current_node.name}"
                         if current_edge.is_async_gate:
                             result_gate = await gate_function(self.graph_state)
                         else:
@@ -559,6 +621,8 @@ class GraphRunner:
                         # the control flow should move to the aggregation node.
                         next_node = current_edge.aggregation_node.node
                         next_edge = current_edge.aggregation_node.edge
+                except _RunStopped:
+                    raise
                 except BaseException as e:
                     if self.traced:
                         edge_trace.error = _format_error(e)
@@ -571,6 +635,8 @@ class GraphRunner:
                         self.trace.edges_trace.append(edge_trace)
                         if self.trace_sinks:
                             self._notify_sinks("on_edge", edge_trace)
+            except _RunStopped:
+                raise
             except BaseException:
                 # Innermost edge wins: a failing branch is named, not its parallel edge.
                 if self._failed_node is None:
@@ -605,6 +671,10 @@ class GraphRunner:
         """
         while True:
             current_node = current_edge.from_node.node
+            # Checked before the branch-end return, so a stop in a branch's
+            # last node still keeps the remaining sibling branches from running.
+            if self._stop_request is not None:
+                raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
                 return
 
@@ -623,6 +693,7 @@ class GraphRunner:
 
                 gate_function = current_edge.gate_function
                 condition = current_edge.condition
+                self._active_source = f"gate:{current_node.name}"
                 result_gate = gate_function(self.graph_state)
                 if result_gate not in condition:
                     raise KeyError(
@@ -672,6 +743,10 @@ class GraphRunner:
         """
         while True:
             current_node = current_edge.from_node.node
+            # Checked before the branch-end return, so a stop in a branch's
+            # last node still keeps the remaining sibling branches from running.
+            if self._stop_request is not None:
+                raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
                 return
 
@@ -696,6 +771,7 @@ class GraphRunner:
 
                         gate_function = current_edge.gate_function
                         condition = current_edge.condition
+                        self._active_source = f"gate:{current_node.name}"
                         result_gate = gate_function(self.graph_state)
                         if result_gate not in condition:
                             raise KeyError(
@@ -723,6 +799,8 @@ class GraphRunner:
                         # the control flow should move to the aggregation node.
                         next_node = current_edge.aggregation_node.node
                         next_edge = current_edge.aggregation_node.edge
+                except _RunStopped:
+                    raise
                 except BaseException as e:
                     edge_trace.error = _format_error(e)
                     raise
@@ -733,6 +811,8 @@ class GraphRunner:
                     self.trace.edges_trace.append(edge_trace)
                     if self.trace_sinks:
                         self._notify_sinks("on_edge", edge_trace)
+            except _RunStopped:
+                raise
             except BaseException:
                 # Innermost edge wins: a failing branch is named, not its parallel edge.
                 if self._failed_node is None:

@@ -148,7 +148,7 @@ class TracesSchema:
             execution started.
         elapsed_time (float): Total execution duration in seconds.
         status (str): "RUNNING" while the run is in progress, then
-            "FINISHED" or "FAILED".
+            "FINISHED", "FAILED" or "STOPPED".
         nodes_trace (list[NodeTrace]): Traces for all nodes executed during the run.
         edges_trace (list[EdgeTrace]): Traces for all edges traversed during the run.
         error (str | None): The exception that failed the run, as
@@ -157,7 +157,10 @@ class TracesSchema:
         failed_node (str | None): The source node of the edge in progress when
             the run failed, or None if it finished.
         final_state (dict | None): The graph state when the run ended (the
-            run's output, or the state at the failure). None while running.
+            run's output, or the state at the failure or stop). None while running.
+        stop_reason (Any): The reason given to `stop()`, or None.
+        stop_source (str | None): Who stopped the run: "node:<name>",
+            "gate:<name>", or None if it wasn't stopped.
     """
     graph_name: str
     graph_description: str
@@ -170,3 +173,5 @@ class TracesSchema:
     error: Optional[str] = None
     failed_node: Optional[str] = None
     final_state: Optional[dict] = None
+    stop_reason: Any = None
+    stop_source: Optional[str] = None

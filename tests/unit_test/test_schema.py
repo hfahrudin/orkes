@@ -133,6 +133,7 @@ def test_trace_json_keeps_its_fields():
     assert set(trace) == {
         "graph_name", "graph_description", "run_id", "start_time", "elapsed_time",
         "status", "nodes_trace", "edges_trace", "error", "failed_node", "final_state",
+        "stop_reason", "stop_source",
     }
     assert set(trace["nodes_trace"][0]) == {"node_name", "node_id", "node_description", "meta"}
     assert set(trace["edges_trace"][0]) == {
