@@ -1,9 +1,11 @@
 """Run control from inside a graph.
 
 Call these from a node (or a conditional gate function) to control the run
-that is executing it. They record a request and return; the node finishes
-normally, its update is applied, and the request takes effect before the
-next node runs.
+that is executing it. They are shortcuts for `runner.pause()` / `runner.stop()`
+on that run's runner; from outside a run, call the runner methods.
+
+They record a request and return; the node finishes normally, its update is
+applied, and the request takes effect before the next node runs.
 
     from orkes.pilot import pause, stop
 
@@ -50,8 +52,7 @@ def pause(reason: Any = None) -> None:
     Raises:
         RuntimeError: If called outside a running graph.
     """
-    runner = _current_runner("pause")
-    runner._request_pause(reason, runner._active_source)
+    _current_runner("pause").pause(reason)
 
 
 def stop(reason: Any = None) -> None:
@@ -64,8 +65,7 @@ def stop(reason: Any = None) -> None:
     Raises:
         RuntimeError: If called outside a running graph.
     """
-    runner = _current_runner("stop")
-    runner._request_stop(reason, runner._active_source)
+    _current_runner("stop").stop(reason)
 
 
 __all__ = ["pause", "stop"]
