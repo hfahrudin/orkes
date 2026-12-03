@@ -5,15 +5,18 @@ that is executing it. They record a request and return; the node finishes
 normally, its update is applied, and the request takes effect before the
 next node runs.
 
-    from orkes.pilot import stop
+    from orkes.pilot import pause, stop
 
     def plan(state):
         if state["cost"] > 5:
             stop("budget exceeded")   # the run ends after this node
+        if state["risky"]:
+            pause("review the plan")  # the run halts after this node
         return {...}
 
-After the run, `runner.status` is "STOPPED" and `runner.stop_reason` holds the
-reason. `run()` returns the state normally; it doesn't raise.
+`run()` returns the state normally; it doesn't raise. Check `runner.status`:
+"STOPPED" (with `runner.stop_reason`) or "PAUSED" (with `runner.pause_reason`;
+call `runner.resume()` to continue).
 """
 from typing import Any
 
@@ -31,6 +34,26 @@ def _current_runner(name: str):
     return runner
 
 
+def pause(reason: Any = None) -> None:
+    """Pauses the run before the next node, as "PAUSED".
+
+    `run()` returns the state so far; `runner.resume()` continues from the
+    next node. Called inside a parallel branch (or in the node that starts
+    one), the pause waits for every branch and lands before the aggregation
+    node. Called in the last node before END, it does nothing: there's
+    nothing left to resume.
+
+    Args:
+        reason: Why the run paused, stored as `runner.pause_reason` and in the
+            trace. Any JSON-serialisable value; usually a short string.
+
+    Raises:
+        RuntimeError: If called outside a running graph.
+    """
+    runner = _current_runner("pause")
+    runner._request_pause(reason, runner._active_source)
+
+
 def stop(reason: Any = None) -> None:
     """Ends the run before the next node, as "STOPPED" (not "FAILED").
 
@@ -45,4 +68,4 @@ def stop(reason: Any = None) -> None:
     runner._request_stop(reason, runner._active_source)
 
 
-__all__ = ["stop"]
+__all__ = ["pause", "stop"]

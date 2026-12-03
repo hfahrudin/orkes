@@ -138,9 +138,17 @@ class GraphRunner:
         self.status = "IDLE"
         self.stop_reason = None
         self.stop_source: Optional[str] = None
+        self.pause_reason = None
+        self.pause_source: Optional[str] = None
         self._stop_request = None
-        # "node:<name>" / "gate:<name>" of what is running now, so a stop
-        # request can record where it came from.
+        self._pause_request = None
+        # The trace's `pauses` entry for the pending or current pause.
+        self._pause_entry: Optional[Dict] = None
+        # Name of the node a paused run continues from.
+        self._cursor: Optional[str] = None
+        self._paused_at: Optional[float] = None
+        # "node:<name>" / "gate:<name>" of what is running now, so a request
+        # can record where it came from.
         self._active_source: Optional[str] = None
         self._running = False
         self.has_async_components = self._compute_has_async_components(nodes_pool)
@@ -170,7 +178,13 @@ class GraphRunner:
         self.status = "RUNNING"
         self.stop_reason = None
         self.stop_source = None
+        self.pause_reason = None
+        self.pause_source = None
         self._stop_request = None
+        self._pause_request = None
+        self._pause_entry = None
+        self._cursor = None
+        self._paused_at = None
         self._active_source = None
         # Copy so the caller's dict isn't modified in place.
         self.graph_state = dict(invoke_state)
@@ -199,17 +213,57 @@ class GraphRunner:
             return
         self._stop_request = (reason, source)
         self.stop_reason, self.stop_source = reason, source
+        # A stop overrules a pending pause.
+        if self._pause_request is not None:
+            self._pause_request = None
+            self._ignore_pause_entry()
+
+    def _request_pause(self, reason, source: Optional[str]) -> None:
+        """Asks the run to pause at the next top-level node boundary. The
+        first request wins; later ones are recorded as ignored. Does nothing
+        unless the run is in progress, or when a stop is already requested."""
+        if self.status != "RUNNING" or self._stop_request is not None:
+            return
+        entry = {"at": time.time(), "reason": reason, "source": source,
+                 "resumed_at": None, "ignored": False}
+        if self._pause_request is not None:
+            entry["ignored"] = True
+            if self.traced:
+                self.trace.pauses.append(entry)
+            return
+        self._pause_request = (reason, source)
+        if self.traced:
+            self.trace.pauses.append(entry)
+            self._pause_entry = entry
+
+    def _ignore_pause_entry(self) -> None:
+        """Marks the pending pause's trace entry as one that never took effect."""
+        if self._pause_entry is not None:
+            self._pause_entry["ignored"] = True
+            self._pause_entry = None
+
+    def _status_after_traversal(self) -> str:
+        """How a traversal that returned (didn't raise) left the run."""
+        if self._stop_request is not None:
+            # A stop requested by the last node before END has no boundary
+            # left to take effect at; it still ends the run as STOPPED.
+            return "STOPPED"
+        if self._cursor is not None:
+            return "PAUSED"
+        if self._pause_request is not None:
+            # Requested by the last node before END: nothing is left to resume.
+            self._pause_request = None
+            self._ignore_pause_entry()
+        return "FINISHED"
 
     def _traverse_to_status(self, start_edge) -> str:
         """Traverses from `start_edge` and returns how the run ended:
-        "FINISHED" or "STOPPED". Errors propagate."""
+        "FINISHED", "STOPPED" or "PAUSED". Errors propagate."""
         try:
             self.traverse_graph(start_edge, self.graph_state.copy())
         except _RunStopped:
             return "STOPPED"
-        # A stop requested by the last node before END has no boundary left
-        # to take effect at; it still ends the run as STOPPED.
-        return "STOPPED" if self._stop_request is not None else "FINISHED"
+        return self._status_after_traversal()
 
     async def _atraverse_to_status(self, start_edge) -> str:
         """Async counterpart to `_traverse_to_status`."""
@@ -217,7 +271,103 @@ class GraphRunner:
             await self.atraverse_graph(start_edge, self.graph_state.copy())
         except _RunStopped:
             return "STOPPED"
-        return "STOPPED" if self._stop_request is not None else "FINISHED"
+        return self._status_after_traversal()
+
+    def _pause_run(self) -> None:
+        """Records a pause that took effect. The run isn't over: no
+        `on_run_end`, and `resume()` continues from `self._cursor`."""
+        reason, source = self._pause_request
+        self._pause_request = None
+        self.pause_reason, self.pause_source = reason, source
+        self._paused_at = time.time()
+        if self.traced:
+            trace = self.trace
+            trace.status = "PAUSED"
+            trace.pause_reason, trace.pause_source = reason, source
+            trace.final_state = _snapshot(self.graph_state)
+            trace.elapsed_time = self._paused_at - trace.start_time
+            if self._pause_entry is not None:
+                self._pause_entry["at"] = self._paused_at
+
+    def _settle(self, status: str, error: Optional[BaseException]) -> None:
+        """Records how a traversal left the run: paused, or ended."""
+        self.status = status
+        if status != "STOPPED":
+            # A stop request followed by an error: the run failed, not stopped.
+            self.stop_reason = self.stop_source = None
+        if status == "PAUSED":
+            self._pause_run()
+            return
+        if self._pause_request is not None:
+            # The run failed before a requested pause could take effect.
+            self._pause_request = None
+            self._ignore_pause_entry()
+        if self.traced:
+            self._end_run(status, error)
+
+    def _drive(self, start_edge) -> Dict:
+        """Traverses from `start_edge` with the run's context set, then
+        settles the run. Shared by `run()` and `resume()`."""
+        if self.traced:
+            token = trace_var.set(self.trace)
+        run_token = run_var.set(self)
+        status, error = "FAILED", None
+        try:
+            status = self._traverse_to_status(start_edge)
+        except BaseException as e:
+            error = e
+            raise
+        finally:
+            run_var.reset(run_token)
+            if self.traced:
+                trace_var.reset(token)
+            self._settle(status, error)
+            if self.traced and status != "PAUSED":
+                self._notify_sinks("on_run_end", self.trace)
+        return self.graph_state
+
+    async def _adrive(self, start_edge) -> Dict:
+        """Async counterpart to `_drive`, shared by `arun()` and `aresume()`."""
+        if self.traced:
+            token = trace_var.set(self.trace)
+        run_token = run_var.set(self)
+        status, error = "FAILED", None
+        try:
+            status = await self._atraverse_to_status(start_edge)
+        except BaseException as e:
+            error = e
+            raise
+        finally:
+            run_var.reset(run_token)
+            if self.traced:
+                trace_var.reset(token)
+            self._settle(status, error)
+            if self.traced and self.trace_sinks and status != "PAUSED":
+                import asyncio  # imported here: keeps `import orkes.graph` light
+
+                # A sink may wait briefly to finish sending; keep that off the event loop.
+                await asyncio.to_thread(self._notify_sinks, "on_run_end", self.trace)
+        return self.graph_state
+
+    def _begin_resume(self):
+        """Checks the run is paused, records the end of the pause and returns
+        the edge to continue from."""
+        if self.status != "PAUSED":
+            raise RuntimeError(
+                f"resume() needs a paused run; this runner's status is {self.status}."
+            )
+        now = time.time()
+        if self.traced:
+            self.trace.paused_time += now - self._paused_at
+            self.trace.status = "RUNNING"
+            if self._pause_entry is not None:
+                self._pause_entry["resumed_at"] = now
+        self._pause_entry = None
+        self._paused_at = None
+        self._active_source = None
+        self.status = "RUNNING"
+        cursor, self._cursor = self._cursor, None
+        return self.nodes_pool[cursor].edge
 
     def _notify_sinks(self, method: str, *args) -> None:
         """Calls `method` on every trace sink. A failing sink is logged and
@@ -327,7 +477,8 @@ class GraphRunner:
             invoke_state (Dict): The initial state to run the graph with.
 
         Returns:
-            Dict: The final state of the graph after execution.
+            Dict: The final state of the graph after execution, or the state
+                so far if a node paused the run (`status == "PAUSED"`).
 
         Raises:
             KeyError: If the invoke_state contains keys not defined in the graph's state.
@@ -351,30 +502,52 @@ class GraphRunner:
         self._running = True
         try:
             self._start_run(invoke_state)
-            start_edge = self.nodes_pool['START'].edge
-
             if self.traced:
                 self._notify_sinks("on_run_start", self.trace)
-                token = trace_var.set(self.trace)
-            run_token = run_var.set(self)
-            status, error = "FAILED", None
-            try:
-                status = self._traverse_to_status(start_edge)
-            except BaseException as e:
-                error = e
-                raise
-            finally:
-                run_var.reset(run_token)
-                self.status = status
-                if status != "STOPPED":
-                    # A stop request followed by an error: the run failed, not stopped.
-                    self.stop_reason = self.stop_source = None
-                if self.traced:
-                    trace_var.reset(token)
-                    self._end_run(status, error)
-                    self._notify_sinks("on_run_end", self.trace)
+            return self._drive(self.nodes_pool['START'].edge)
+        finally:
+            self._running = False
 
-            return self.graph_state
+    def resume(self) -> Dict:
+        """Continues a paused run from the node after the pause.
+
+        Same `run_id`, trace and pass counters as before the pause, so
+        `max_passes` still holds across resumes. Continues from
+        `graph_state` as it is now, including edits made while paused.
+
+        Returns:
+            Dict: The state when the run ends or pauses again; check `status`.
+
+        Raises:
+            RuntimeError: If the run isn't paused, or the graph has async
+                functions (use `aresume()`).
+        """
+        if self.has_async_components:
+            raise RuntimeError(
+                "This graph contains an async node function or async conditional "
+                "gate function; use aresume() instead of resume()."
+            )
+        if self._running:
+            raise RuntimeError("resume() was called while this runner is executing a run.")
+        start_edge = self._begin_resume()
+        self._running = True
+        try:
+            return self._drive(start_edge)
+        finally:
+            self._running = False
+
+    async def aresume(self) -> Dict:
+        """Async counterpart to `resume()`; works for any graph `arun()` can run.
+
+        Raises:
+            RuntimeError: If the run isn't paused.
+        """
+        if self._running:
+            raise RuntimeError("aresume() was called while this runner is executing a run.")
+        start_edge = self._begin_resume()
+        self._running = True
+        try:
+            return await self._adrive(start_edge)
         finally:
             self._running = False
 
@@ -389,7 +562,8 @@ class GraphRunner:
             invoke_state (Dict): The initial state to run the graph with.
 
         Returns:
-            Dict: The final state of the graph after execution.
+            Dict: The final state of the graph after execution, or the state
+                so far if a node paused the run (`status == "PAUSED"`).
 
         Raises:
             KeyError: If the invoke_state contains keys not defined in the graph's state.
@@ -407,34 +581,9 @@ class GraphRunner:
         self._running = True
         try:
             self._start_run(invoke_state)
-            start_edge = self.nodes_pool['START'].edge
-
             if self.traced:
                 self._notify_sinks("on_run_start", self.trace)
-                token = trace_var.set(self.trace)
-            run_token = run_var.set(self)
-            status, error = "FAILED", None
-            try:
-                status = await self._atraverse_to_status(start_edge)
-            except BaseException as e:
-                error = e
-                raise
-            finally:
-                run_var.reset(run_token)
-                self.status = status
-                if status != "STOPPED":
-                    # A stop request followed by an error: the run failed, not stopped.
-                    self.stop_reason = self.stop_source = None
-                if self.traced:
-                    trace_var.reset(token)
-                    self._end_run(status, error)
-                if self.traced and self.trace_sinks:
-                    import asyncio  # imported here: keeps `import orkes.graph` light
-
-                    # A sink may wait briefly to finish sending; keep that off the event loop.
-                    await asyncio.to_thread(self._notify_sinks, "on_run_end", self.trace)
-
-            return self.graph_state
+            return await self._adrive(self.nodes_pool['START'].edge)
         finally:
             self._running = False
 
@@ -560,6 +709,12 @@ class GraphRunner:
                 raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
                 return
+            # Pauses take effect only at the top level: a pause inside a
+            # parallel branch waits for every branch, then lands here,
+            # before the aggregation node.
+            if self._pause_request is not None and stop_node_name is None:
+                self._cursor = current_node.name
+                return
 
             edge_token = edge_id_var.set(current_edge.id) if self.traced else None
             try:
@@ -677,6 +832,12 @@ class GraphRunner:
                 raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
                 return
+            # Pauses take effect only at the top level: a pause inside a
+            # parallel branch waits for every branch, then lands here,
+            # before the aggregation node.
+            if self._pause_request is not None and stop_node_name is None:
+                self._cursor = current_node.name
+                return
 
             self._count_pass(current_edge)
 
@@ -748,6 +909,12 @@ class GraphRunner:
             if self._stop_request is not None:
                 raise _RunStopped
             if stop_node_name and current_node.name == stop_node_name:
+                return
+            # Pauses take effect only at the top level: a pause inside a
+            # parallel branch waits for every branch, then lands here,
+            # before the aggregation node.
+            if self._pause_request is not None and stop_node_name is None:
+                self._cursor = current_node.name
                 return
 
             edge_token = edge_id_var.set(current_edge.id)

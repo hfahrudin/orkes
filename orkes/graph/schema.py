@@ -146,9 +146,10 @@ class TracesSchema:
         run_id (str): The unique identifier for this execution run.
         start_time (float): The Unix timestamp (in seconds) indicating when the
             execution started.
-        elapsed_time (float): Total execution duration in seconds.
-        status (str): "RUNNING" while the run is in progress, then
-            "FINISHED", "FAILED" or "STOPPED".
+        elapsed_time (float): Total execution duration in seconds, wall-clock
+            from start to end (paused time included; see `paused_time`).
+        status (str): "RUNNING" while the run is in progress, "PAUSED" while
+            it waits for `resume()`, then "FINISHED", "FAILED" or "STOPPED".
         nodes_trace (list[NodeTrace]): Traces for all nodes executed during the run.
         edges_trace (list[EdgeTrace]): Traces for all edges traversed during the run.
         error (str | None): The exception that failed the run, as
@@ -157,10 +158,20 @@ class TracesSchema:
         failed_node (str | None): The source node of the edge in progress when
             the run failed, or None if it finished.
         final_state (dict | None): The graph state when the run ended (the
-            run's output, or the state at the failure or stop). None while running.
+            run's output, or the state at the failure or stop). While paused,
+            the state so far. None while running.
         stop_reason (Any): The reason given to `stop()`, or None.
         stop_source (str | None): Who stopped the run: "node:<name>",
             "gate:<name>", or None if it wasn't stopped.
+        pause_reason (Any): The reason given to the current or last `pause()`.
+        pause_source (str | None): Who asked for the current or last pause.
+        paused_time (float): Total seconds spent paused.
+            `elapsed_time - paused_time` is the active time.
+        pauses (list[dict]): Every pause request, in order, as
+            `{at, reason, source, resumed_at, ignored}`. `ignored` is True for
+            a request that never took effect (a second request before the
+            first took effect, one overruled by a stop, or one made in the
+            last node); those have no `resumed_at`.
     """
     graph_name: str
     graph_description: str
@@ -175,3 +186,7 @@ class TracesSchema:
     final_state: Optional[dict] = None
     stop_reason: Any = None
     stop_source: Optional[str] = None
+    pause_reason: Any = None
+    pause_source: Optional[str] = None
+    paused_time: float = 0.0
+    pauses: list[dict] = field(default_factory=list)
