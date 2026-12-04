@@ -387,6 +387,14 @@ class GraphRunner:
         if self.traced:
             self._end_run(status, error)
 
+    def _interrupted(self, source: str) -> str:
+        """Records a run cut short by Ctrl+C ("interrupt") or task
+        cancellation ("cancelled") as a stop, not a failure. If a stop was
+        already requested, that one is kept. Returns "STOPPED"."""
+        with self._lock:
+            self._request_stop(None, source)
+        return "STOPPED"
+
     def _drive(self, start_edge) -> Dict:
         """Traverses from `start_edge` with the run's context set, then
         settles the run. Shared by `run()` and `resume()`."""
@@ -396,6 +404,9 @@ class GraphRunner:
         status, error = "FAILED", None
         try:
             status = self._traverse_to_status(start_edge)
+        except KeyboardInterrupt:
+            status = self._interrupted("interrupt")
+            raise
         except BaseException as e:
             error = e
             raise
@@ -413,9 +424,17 @@ class GraphRunner:
         if self.traced:
             token = trace_var.set(self.trace)
         run_token = run_var.set(self)
+        import asyncio  # imported here: keeps `import orkes.graph` light
+
         status, error = "FAILED", None
         try:
             status = await self._atraverse_to_status(start_edge)
+        except KeyboardInterrupt:
+            status = self._interrupted("interrupt")
+            raise
+        except asyncio.CancelledError:
+            status = self._interrupted("cancelled")
+            raise
         except BaseException as e:
             error = e
             raise
@@ -425,8 +444,6 @@ class GraphRunner:
                 trace_var.reset(token)
             self._settle(status, error)
             if self.traced and self.trace_sinks and status != "PAUSED":
-                import asyncio  # imported here: keeps `import orkes.graph` light
-
                 # A sink may wait briefly to finish sending; keep that off the event loop.
                 await asyncio.to_thread(self._notify_sinks, "on_run_end", self.trace)
         return self.graph_state
@@ -569,6 +586,8 @@ class GraphRunner:
                           use `arun()` instead. Also raised if this instance is
                           already executing a run -- each concurrent execution
                           needs its own `compile()`'d instance.
+            KeyboardInterrupt: Re-raised after Ctrl+C. The run is recorded
+                as "STOPPED" with `stop_source == "interrupt"`, not "FAILED".
         """
         if self.has_async_components:
             raise RuntimeError(
@@ -655,6 +674,10 @@ class GraphRunner:
             RuntimeError: If this instance is already executing a run -- each
                           concurrent execution needs its own `compile()`'d
                           instance.
+            asyncio.CancelledError: Re-raised when the task running `arun()`
+                is cancelled. The run is recorded as "STOPPED" with
+                `stop_source == "cancelled"`. Ctrl+C under `asyncio.run()`
+                arrives this way too: asyncio turns it into a cancellation.
         """
         if self._running:
             raise RuntimeError(
