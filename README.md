@@ -14,7 +14,9 @@
   </a>
 </p>
 
-Orkes is a Python library for building, coordinating, and observing any complex workflow that can be represented as a graph. While it is well-suited for building LLM-powered agentic systems, its core focus is on providing a flexible and intuitive graph-based framework (inspired by NetworkX) with an emphasis on explicit control flow, transparent logic, and comprehensive traceability.
+Orkes is a lightweight Python framework for building workflows as explicit graphs, with **observability and traceability built in**. Each step is a plain Python function, and every run is traced: the state at each step, every LLM call, timings and errors, viewable as an HTML trace or live in [Orkes Watcher](#sending-traces-to-orkes-watcher). Runs can be paused, resumed and stopped, from a node or from your own code.
+
+It works for any workflow you can draw as a graph (the graph API is inspired by NetworkX). LLM agents are one of its most important use cases: an agent's loop maps naturally onto a graph, and long agent runs are where step-by-step traces and run control matter most.
 
 
 ## Getting Started

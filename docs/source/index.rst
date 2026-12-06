@@ -4,6 +4,8 @@ Orkes Documentations
 
 **Date**: |today| **Version**: |version|
 
+Orkes is a lightweight framework for building workflows and LLM agents as explicit graphs, with observability and traceability built in.
+
 **Useful links**:
 `Binary Installers <https://pypi.org/project/orkes/>`__ |
 `Source Repository <https://github.com/hfahrudin/orkes>`__ |

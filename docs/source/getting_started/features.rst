@@ -4,7 +4,7 @@
 Features
 ========
 
-Orkes is designed with a focus on providing a clear, flexible, and powerful framework for building complex workflows. Here are some of the key features that make this possible:
+Orkes is built for workflows, including LLM agents, that need to be observable, traceable and controllable. Here are the features that make this possible:
 
 Graph-based Architecture
 ------------------------

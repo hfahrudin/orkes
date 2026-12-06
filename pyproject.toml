@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orkes"
 version = "0.1.4.1"
-description = "A lightweight orchestration framework for LLM agents, no abstractions you don’t need, no bloated APIs, just clean coordination logic that works."
+description = "A lightweight framework for building workflows and LLM agents as explicit graphs, with observability and traceability built in."
 readme = "README.md"
 requires-python = ">=3.10"
 # Fixed: Use a simple string for license (PEP 639) to stop warnings

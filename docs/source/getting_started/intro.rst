@@ -4,7 +4,7 @@
 Introduction
 ===============
 
-Built for developers who need total control, Orkes is a low-abstraction, lightweight, Python library for orchestrating complex workflows. While it is well-suited for agentic systems, its core focus is on providing a general-purpose graph-based framework that combines deep customization with native observation tools. Orkes provides the transparency required to move complex systems from experimental hacks to reliable, observable environments.
+Orkes is a lightweight, low-abstraction Python framework for building workflows as explicit graphs, with observability and traceability built in. Each step is a plain Python function; every run is traced (the state at each step, every LLM call, timings and errors) and can be viewed as an HTML trace or live in Orkes Watcher; and runs can be paused, resumed and stopped. It works for any workflow you can draw as a graph, and LLM agents are one of its most important use cases. Orkes provides the transparency required to move complex systems from experimental hacks to reliable, observable environments.
 
 Background
 ----------
