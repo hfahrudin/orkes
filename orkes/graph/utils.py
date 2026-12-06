@@ -5,7 +5,8 @@ from functools import wraps
 import time
 from orkes.shared.context import edge_trace_var
 from orkes.graph.schema import FunctionTraceSchema
-from orkes.graph.trace_state import _copy
+from orkes.graph.trace_state import _copy, _Limiter
+from orkes.shared.context import run_var
 
 def orkes_tracable(func):
     """
@@ -32,6 +33,14 @@ def orkes_tracable(func):
     the record shows what went in and came out even if they're changed
     later (values that can't be copied are recorded as they are).
     """
+    def _record(value, what):
+        limiter = getattr(run_var.get(), "_limiter", None) or _Limiter(None)
+        return limiter.value(value, f"{what} of traced function {func.__name__!r}", copy_value=True)
+
+    def _record_inputs(args, kwargs):
+        return (tuple(_record(a, "an argument") for a in args),
+                {k: _record(v, f"argument {k!r}") for k, v in kwargs.items()})
+
     def _build_trace(result, args, kwargs, elapsed):
         # Attempt to create the trace object once
         try:
@@ -59,13 +68,12 @@ def orkes_tracable(func):
             if not edge_trace:
                 return await func(*args, **kwargs)
 
-            recorded_args = tuple(_copy(a) for a in args)
-            recorded_kwargs = {k: _copy(v) for k, v in kwargs.items()}
+            recorded_args, recorded_kwargs = _record_inputs(args, kwargs)
             start_time = time.time()
             result = await func(*args, **kwargs)
             elapsed = time.time() - start_time
 
-            function_trace = _build_trace(_copy(result), recorded_args, recorded_kwargs, elapsed)
+            function_trace = _build_trace(_record(result, "return value"), recorded_args, recorded_kwargs, elapsed)
 
             if edge_trace.function_traces is None:
                 edge_trace.function_traces = []
@@ -80,13 +88,12 @@ def orkes_tracable(func):
         if not edge_trace:
             return func(*args, **kwargs)
 
-        recorded_args = tuple(_copy(a) for a in args)
-        recorded_kwargs = {k: _copy(v) for k, v in kwargs.items()}
+        recorded_args, recorded_kwargs = _record_inputs(args, kwargs)
         start_time = time.time()
         result = func(*args, **kwargs)
         elapsed = time.time() - start_time
 
-        function_trace = _build_trace(_copy(result), recorded_args, recorded_kwargs, elapsed)
+        function_trace = _build_trace(_record(result, "return value"), recorded_args, recorded_kwargs, elapsed)
 
         if edge_trace.function_traces is None:
             edge_trace.function_traces = []

@@ -518,6 +518,7 @@ def test_concurrent_runs_are_never_mixed(fake_watcher):
 def test_large_fields_are_truncated(fake_watcher):
     sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
     runner = _linear(sink)
+    runner.trace_limit = None              # the sink's own limit, not the trace's
     runner.run({"n": 0, "data": {"blob": "x" * 300_000}})
 
     _validate(fake_watcher.bodies)

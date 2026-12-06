@@ -3,6 +3,7 @@ from orkes.graph.utils import function_assertion, is_typeddict_class
 from orkes.graph.unit import Node, Edge, ForwardEdge, ConditionalEdge, _StartNode, _EndNode, ParallelEdge, AggregationNode
 from orkes.graph.schema import NodePoolItem
 from orkes.graph.runner import GraphRunner
+from orkes.graph.trace_state import DEFAULT_TRACE_LIMIT
 import uuid
 
 class OrkesGraph:
@@ -44,7 +45,7 @@ class OrkesGraph:
         {'messages': ['Hello from node1', 'Hello from node2']}
     """
 
-    def __init__(self, state, name: str = "default_graph", description: str = "", traced: bool = True, trace_sinks: Optional[List] = None):
+    def __init__(self, state, name: str = "default_graph", description: str = "", traced: bool = True, trace_sinks: Optional[List] = None, trace_limit: Optional[int] = DEFAULT_TRACE_LIMIT):
         """Initializes an OrkesGraph.
 
         Args:
@@ -54,6 +55,12 @@ class OrkesGraph:
             traced (bool, optional): Whether to trace the graph execution. Defaults to True.
             trace_sinks (list, optional): Objects that receive each run's trace as it
                 happens, e.g. `orkes.exporters.watcher.WatcherSink`. Requires `traced=True`.
+            trace_limit (int, optional): Largest size, in bytes, of one value the
+                trace records (a state value, list item, LLM message field or
+                traced function argument). A bigger one is recorded as
+                `{"_truncated": True, "size": ..., "type": ..., "preview"/"length": ...}`;
+                the state itself is never changed. Defaults to 256 KB; `None`
+                records everything.
 
         Raises:
             TypeError: If the state is not a TypedDict class.
@@ -65,6 +72,7 @@ class OrkesGraph:
         if trace_sinks and not traced:
             raise ValueError("trace_sinks need tracing; remove traced=False to use them.")
         self.trace_sinks = list(trace_sinks or [])
+        self.trace_limit = trace_limit
         self.description = description
         self.id = "graph_" + str(uuid.uuid4())
         self.START = _StartNode(self.state)
@@ -361,7 +369,8 @@ class OrkesGraph:
                            nodes_pool=self._nodes_pool,
                            graph_type=self.state,
                            traced=self.traced,
-                           trace_sinks=self.trace_sinks)
+                           trace_sinks=self.trace_sinks,
+                           trace_limit=self.trace_limit)
 
     def detect_loop(self):
         """Detects loops in the graph.

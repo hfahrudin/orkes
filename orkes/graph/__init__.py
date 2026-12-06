@@ -10,7 +10,7 @@ from .schema import (
 )
 from .unit import Node, AggregationNode, Edge, ForwardEdge, ConditionalEdge, ParallelEdge
 from .utils import orkes_tracable, function_assertion, is_typeddict_class
-from .trace_state import state_at, llm_messages_at
+from .trace_state import state_at, llm_messages_at, is_truncated
 
 __all__ = [
     "OrkesGraph",
@@ -32,4 +32,5 @@ __all__ = [
     "is_typeddict_class",
     "state_at",
     "llm_messages_at",
+    "is_truncated",
 ]

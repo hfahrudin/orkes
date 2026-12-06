@@ -139,6 +139,37 @@ It works on a trace loaded from its JSON file too. For a step inside a
 parallel branch it returns the branch's own state, and it includes changes
 made to ``runner.graph_state`` while the run was paused.
 
+Size Limits
+-----------
+
+One recorded value can still be huge: a tool that reads a 5 MB file, a
+base64 image in the state, a prompt with whole documents pasted in. Each
+value the trace records is limited to ``trace_limit`` bytes (256 KB by
+default). A bigger one is recorded as a marker:
+
+.. code-block:: python
+
+   {"_truncated": True, "size": 5872025, "type": "str", "preview": "ERROR timeout\nERROR ..."}
+
+Containers get ``"length"`` instead of ``"preview"``. A dict keeps the fields
+that fit, so a message still shows its ``role`` with only its ``content``
+cut. Lists are limited item by item.
+
+The limit applies to what's recorded only: the state your nodes see and
+what ``run()`` returns are never changed. It covers each value in the
+initial and final state and in every step's changes, each LLM message and
+tool schema, and each ``@orkes_tracable`` argument and return value. The
+first truncation in a run logs one warning naming the node and key.
+
+.. code-block:: python
+
+   graph = OrkesGraph(State, trace_limit=1024 * 1024)   # 1 MB per value
+   graph = OrkesGraph(State, trace_limit=None)          # record everything
+   runner.trace_limit = None                            # from the next run
+
+``orkes.graph.is_truncated(value)`` tells a marker from a real value.
+``state_at()`` returns the marker in place of the value.
+
 Saving and Sending Traces
 -------------------------
 

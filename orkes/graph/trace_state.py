@@ -10,7 +10,10 @@ copy (the reference), so changes made in place (`state["x"].append(...)`)
 are caught whatever the node returns.
 """
 import copy
+import dataclasses
 import heapq
+import json
+import logging
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -219,6 +222,146 @@ def state_at(trace, index: int) -> Dict:
         if ready is target:
             return _copy_state(before)
     raise IndexError(f"edge {index} could not be replayed")
+
+
+# --- Size limits --------------------------------------------------------------
+
+# Bytes per recorded value: a bigger value is recorded as a marker. The state
+# the nodes see and what `run()` returns are never changed.
+DEFAULT_TRACE_LIMIT = 256 * 1024
+_PREVIEW_CHARS = 200
+
+logger = logging.getLogger("orkes")
+
+
+def _json_size(value, budget: float = float("inf")) -> int:
+    """About how many bytes `value` takes in a trace file, as `to_json`
+    writes it. Stops counting once past `budget`, so checking a huge value
+    against a limit costs about as much as the limit, not the value."""
+    t = type(value)
+    if t is str:
+        if value.isascii() or len(value) > budget:
+            return len(value) + 2
+        return len(json.dumps(value))       # non-ASCII is written as \uXXXX escapes
+    if value is None or t is bool or t is int or t is float:
+        return len(repr(value))
+    if t is dict or isinstance(value, dict):
+        total = 2
+        for key, item in value.items():
+            total += (len(key) if type(key) is str else len(str(key))) + 4
+            total += _json_size(item, budget - total)
+            if total > budget:
+                break
+        return total
+    if t is list or t is tuple or isinstance(value, (list, tuple)):
+        total = 2
+        for item in value:
+            total += _json_size(item, budget - total) + 1
+            if total > budget:
+                break
+        return total
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        total = 2
+        for field in dataclasses.fields(value):
+            total += len(field.name) + 4 + _json_size(getattr(value, field.name), budget - total)
+            if total > budget:
+                break
+        return total
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) + 5
+    return _json_size(str(value), budget)
+
+
+def _marker(value, size: int) -> Dict:
+    """What's recorded instead of a value over the limit."""
+    marker: Dict[str, Any] = {"_truncated": True, "size": size, "type": type(value).__name__}
+    if isinstance(value, str):
+        marker["preview"] = value[:_PREVIEW_CHARS]
+    elif hasattr(value, "__len__"):
+        try:
+            marker["length"] = len(value)
+        except Exception:
+            pass
+    return marker
+
+
+def is_truncated(value) -> bool:
+    """Whether a recorded value is a marker for a value over `trace_limit`."""
+    return type(value) is dict and value.get("_truncated") is True
+
+
+class _Limiter:
+    """Applies a run's `trace_limit` to what's recorded, and warns once per
+    run for each place a value was over it."""
+
+    def __init__(self, limit: Optional[int]):
+        self.limit = limit
+        self._warned = set()
+
+    def value(self, value, where: str, copy_value: bool = False, warn_as=None):
+        """`value`, or what's recorded instead if it's over the limit: for a
+        dict, the same dict with its too-big fields replaced (so `role` or
+        `id` stay readable), otherwise a marker. With `copy_value`, a value
+        under the limit is returned as a copy."""
+        if self.limit is not None and _json_size(value, self.limit) > self.limit:
+            if type(value) is dict:
+                fields = {key: self.value(item, where, warn_as=warn_as or where) for key, item in value.items()}
+                if _json_size(fields, self.limit) <= self.limit:
+                    return fields
+            size = _json_size(value)
+            self._warn(warn_as or where, where, size)
+            return _marker(value, size)
+        return _copy(value) if copy_value else value
+
+    def _warn(self, key, where: str, size: int) -> None:
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        logger.warning(
+            "Trace: %s is %s, over trace_limit (%s); the trace records a truncated "
+            "marker instead. The value itself is unchanged. Values over the limit "
+            "here are truncated without another warning for the rest of this run.",
+            where, _human(size), _human(self.limit))
+
+    def state_value(self, value, key: str, where: str):
+        """A state value: a list is limited item by item, so its length and
+        later appends to it stay right."""
+        where = f"{where} state key {key!r}".strip()
+        if self.limit is not None and type(value) is list:
+            limited = None
+            for i, item in enumerate(value):
+                recorded = self.value(item, f"an item of {where}", warn_as=key)
+                if recorded is not item:
+                    if limited is None:
+                        limited = list(value)
+                    limited[i] = recorded
+            return value if limited is None else limited
+        return self.value(value, where, warn_as=key)
+
+    def state(self, state: Optional[Dict], where: str) -> Optional[Dict]:
+        if self.limit is None or not state:
+            return state
+        return {key: self.state_value(value, key, where) for key, value in state.items()}
+
+    def update(self, update: Dict, where: str) -> Dict:
+        """A `state_update` with values over the limit replaced. Builds new
+        dicts and lists, so the reference the update came from is unchanged."""
+        if self.limit is None or not update:
+            return update
+        limited = dict(update)
+        if "set" in update:
+            limited["set"] = {key: self.state_value(value, key, where) for key, value in update["set"].items()}
+        if "append" in update:
+            limited["append"] = {key: self.state_value(tail, key, where) for key, tail in update["append"].items()}
+        return limited
+
+
+def _human(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size} bytes"
 
 
 # --- LLM calls ----------------------------------------------------------------

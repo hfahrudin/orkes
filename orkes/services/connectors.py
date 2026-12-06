@@ -124,6 +124,13 @@ class UniversalLLMClient(LLMInterface):
             number = None
             recorded = {"count": len(message_dicts)} if mode == "none" else {"messages": _copy(message_dicts)}
             tools = _copy(tools)
+        limiter = getattr(runner, "_limiter", None)
+        if limiter is not None and limiter.limit is not None:
+            where = "a message sent to the LLM"
+            if "messages" in recorded:
+                recorded = {**recorded, "messages": [limiter.value(m, where) for m in recorded["messages"]]}
+            if isinstance(tools, list):
+                tools = [limiter.value(t, "a tool schema sent to the LLM") for t in tools]
         edge_trace.llm_traces.append(LLMTraceSchema(
             call_number=number,
             messages=recorded,

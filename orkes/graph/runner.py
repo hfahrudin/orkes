@@ -13,7 +13,7 @@ from orkes.shared.schema import to_dict, to_json
 from orkes.graph.unit import _EndNode, _StartNode, AggregationNode
 from orkes.visualizer.generator import TraceInspector
 from orkes.shared.context import trace_var, edge_id_var, edge_trace_var, run_var
-from orkes.graph.trace_state import diff_state, _MessageLog
+from orkes.graph.trace_state import DEFAULT_TRACE_LIMIT, diff_state, _Limiter, _MessageLog
 
 logger = logging.getLogger("orkes")
 
@@ -98,7 +98,7 @@ class GraphRunner:
         trace_inspector (TraceInspector): An object to generate a visualization of the trace.
     """
 
-    def __init__(self, graph_name: str, graph_description: str, nodes_pool: Dict[str, NodePoolItem], graph_type: Dict, traces_dir: str = "traces", auto_save_trace: bool = False, traced: bool = True, trace_sinks: Optional[list] = None):
+    def __init__(self, graph_name: str, graph_description: str, nodes_pool: Dict[str, NodePoolItem], graph_type: Dict, traces_dir: str = "traces", auto_save_trace: bool = False, traced: bool = True, trace_sinks: Optional[list] = None, trace_limit: Optional[int] = DEFAULT_TRACE_LIMIT):
         """Initializes the GraphRunner.
 
         Args:
@@ -112,6 +112,8 @@ class GraphRunner:
             traced (bool, optional): Whether to enable tracing. Defaults to True.
             trace_sinks (list, optional): Objects that receive the trace as the
                 run happens (see `orkes.exporters.TraceSink`).
+            trace_limit (int, optional): Largest size, in bytes, of one recorded
+                value; see `OrkesGraph`. `None` records everything.
         """
         self.state_def = graph_type
         self.nodes_pool = nodes_pool
@@ -129,6 +131,8 @@ class GraphRunner:
         self.traces_dir = traces_dir
         self.run_number = 0
         self.auto_save_trace = auto_save_trace
+        self.trace_limit = trace_limit
+        self._limiter = _Limiter(None)
         self._pending_branch_results = None
         # Per-run pass count for each edge, keyed by edge id. Kept on the
         # runner (not on the shared Edge objects) so separate compile()'d
@@ -211,16 +215,17 @@ class GraphRunner:
         self._llm_log = None
         if self.traced:
             self._llm_log = _MessageLog()
+            self._limiter = _Limiter(self.trace_limit)
             self.trace = self._new_trace()
             self.trace.start_time = time.time()
             self._reference = _snapshot(self.graph_state)
             # Shares values with the reference, which replaces values and
             # never changes them in place.
-            self.trace.initial_state = dict(self._reference)
+            self.trace.initial_state = self._limiter.state(dict(self._reference), "the initial")
 
     def _end_run(self, status: str, error: Optional[BaseException] = None) -> None:
         """Records the final status, state, error and elapsed time of a traced run."""
-        self.trace.final_state = _snapshot(self.graph_state)
+        self.trace.final_state = self._limiter.state(_snapshot(self.graph_state), "the final")
         self.trace.status = status
         if status == "FAILED":
             self.trace.error = _format_error_with_traceback(error)
@@ -387,7 +392,7 @@ class GraphRunner:
             trace = self.trace
             trace.status = "PAUSED"
             trace.pause_reason, trace.pause_source = reason, source
-            trace.final_state = _snapshot(self.graph_state)
+            trace.final_state = self._limiter.state(_snapshot(self.graph_state), "the final")
             trace.elapsed_time = self._paused_at - trace.start_time
             if self._pause_entry is not None:
                 self._pause_entry["at"] = self._paused_at
@@ -545,12 +550,13 @@ class GraphRunner:
             return
         edit = diff_state(self._reference, self.graph_state)
         if edit:
-            self._pause_entry["state_edit"] = edit
+            self._pause_entry["state_edit"] = self._limiter.update(edit, "while paused,")
 
     def _record_update(self, edge_trace) -> None:
         """Records what changed in the state since the last record as the
         edge's `state_update`."""
-        edge_trace.state_update = diff_state(self._reference, self.graph_state)
+        edge_trace.state_update = self._limiter.update(
+            diff_state(self._reference, self.graph_state), f"after node {edge_trace.from_node!r},")
 
     def _notify_sinks(self, method: str, *args) -> None:
         """Calls `method` on every trace sink. A failing sink is logged and
