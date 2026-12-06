@@ -162,9 +162,13 @@ class TracesSchema:
             the state so far. None while running.
         stop_reason (Any): The reason given to `stop()`, or None.
         stop_source (str | None): Who stopped the run: "node:<name>",
-            "gate:<name>", or None if it wasn't stopped.
+            "gate:<name>", "external" (a runner method called from outside
+            the run), "interrupt" (Ctrl+C), "cancelled" (task cancellation),
+            "superseded" (a new run started while paused), or None if it
+            wasn't stopped.
         pause_reason (Any): The reason given to the current or last `pause()`.
-        pause_source (str | None): Who asked for the current or last pause.
+        pause_source (str | None): Who asked for the current or last pause:
+            "node:<name>", "gate:<name>" or "external".
         paused_time (float): Total seconds spent paused.
             `elapsed_time - paused_time` is the active time.
         pauses (list[dict]): Every pause request, in order, as

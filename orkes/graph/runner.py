@@ -155,6 +155,12 @@ class GraphRunner:
         # can record where it came from.
         self._active_source: Optional[str] = None
         self._running = False
+        # Cleared when a traced run pauses, set once the sinks have had
+        # `on_run_pause`. A resume or stop from another thread waits for it,
+        # so sinks always see the pause before what follows it.
+        self._pause_delivered = threading.Event()
+        self._pause_delivered.set()
+        self._delivering_thread: Optional[int] = None
         self.has_async_components = self._compute_has_async_components(nodes_pool)
 
     def _new_trace(self) -> TracesSchema:
@@ -272,6 +278,7 @@ class GraphRunner:
     def _end_stopped_pause(self) -> None:
         """Records the end of a run stopped while paused and tells the sinks."""
         if self.traced:
+            self._wait_pause_delivered()
             self._end_run("STOPPED")
             self._notify_sinks("on_run_end", self.trace)
 
@@ -367,6 +374,48 @@ class GraphRunner:
             trace.elapsed_time = self._paused_at - trace.start_time
             if self._pause_entry is not None:
                 self._pause_entry["at"] = self._paused_at
+            self._pause_delivered.clear()
+            if self.auto_save_trace:
+                self.save_run_trace()
+
+    def _deliver_pause(self) -> None:
+        """Calls `on_run_pause` on the sinks if the run just paused. Called by
+        the thread that ran the run, after `_running` is cleared."""
+        if self._pause_delivered.is_set():
+            return
+        self._delivering_thread = threading.get_ident()
+        try:
+            self._notify_sinks("on_run_pause", self.trace)
+        finally:
+            self._delivering_thread = None
+            self._pause_delivered.set()
+
+    async def _adeliver_pause(self) -> None:
+        """Async counterpart to `_deliver_pause`: sinks run in a worker thread."""
+        if self._pause_delivered.is_set():
+            return
+        if not self.trace_sinks:
+            self._pause_delivered.set()
+            return
+        import asyncio  # imported here: keeps `import orkes.graph` light
+
+        await asyncio.to_thread(self._deliver_pause)
+
+    def _wait_pause_delivered(self) -> None:
+        """Waits until the sinks have had `on_run_pause` for the current
+        pause. A sink that resumes or stops the run from inside
+        `on_run_pause` doesn't wait on itself."""
+        if threading.get_ident() != self._delivering_thread:
+            self._pause_delivered.wait()
+
+    def _announce_resume(self) -> None:
+        """Tells the sinks a paused run continues, and rewrites the trace file."""
+        if not self.traced:
+            return
+        self._wait_pause_delivered()
+        self._notify_sinks("on_run_resume", self.trace)
+        if self.auto_save_trace:
+            self.save_run_trace()
 
     def _settle(self, status: str, error: Optional[BaseException]) -> None:
         """Records how a traversal left the run: paused, or ended."""
@@ -611,6 +660,7 @@ class GraphRunner:
             return self._drive(self.nodes_pool['START'].edge)
         finally:
             self._running = False
+            self._deliver_pause()
 
     def resume(self) -> Dict:
         """Continues a paused run from the node after the pause.
@@ -636,9 +686,11 @@ class GraphRunner:
         start_edge = self._begin_resume()
         self._running = True
         try:
+            self._announce_resume()
             return self._drive(start_edge)
         finally:
             self._running = False
+            self._deliver_pause()
 
     async def aresume(self) -> Dict:
         """Async counterpart to `resume()`; works for any graph `arun()` can run.
@@ -651,9 +703,11 @@ class GraphRunner:
         start_edge = self._begin_resume()
         self._running = True
         try:
+            self._announce_resume()
             return await self._adrive(start_edge)
         finally:
             self._running = False
+            await self._adeliver_pause()
 
     async def arun(self, invoke_state: Dict) -> Dict:
         """Runs the graph asynchronously with a given initial state.
@@ -699,6 +753,7 @@ class GraphRunner:
             return await self._adrive(self.nodes_pool['START'].edge)
         finally:
             self._running = False
+            await self._adeliver_pause()
 
     def traverse_graph(self, current_edge: Union[ForwardEdge, ConditionalEdge], input_state: Dict, stop_node_name: Optional[str] = None):
         """Traverses the graph, either with or without tracing.

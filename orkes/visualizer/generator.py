@@ -74,7 +74,9 @@ class TraceInspector:
         status_color_wheel = {
             "FINISHED": "#007bff",
             "FAILED": "#dc3545",
-            "INTERRUPTED": "#ffc107",
+            "STOPPED": "#fd7e14",
+            "PAUSED": "#ffc107",
+            "RUNNING": "#28a745",
         }
         
         body_rows = []
@@ -104,6 +106,25 @@ class TraceInspector:
         body_html = f'<div id="title-card-body">{"".join(body_rows)}</div>'
         
         return header_html + body_html
+
+    @staticmethod
+    def _control_rows(data: Dict, status: str) -> Dict:
+        """Title card rows for a stopped or paused run: who and why."""
+        def describe(reason, source):
+            text = source or "unknown"
+            if reason is not None:
+                text += f" ({json.dumps(reason, default=str)})"
+            return text
+
+        rows = {}
+        if status == "STOPPED":
+            rows["Stopped By"] = describe(data.get("stop_reason"), data.get("stop_source"))
+        elif status == "PAUSED":
+            rows["Paused By"] = describe(data.get("pause_reason"), data.get("pause_source"))
+        taken = [p for p in data.get("pauses") or [] if not p.get("ignored")]
+        if taken:
+            rows["Pauses"] = len(taken)
+        return rows
 
     def _get_next_color(self) -> str:
         """Returns the next color from the node color iterator."""
@@ -234,8 +255,10 @@ class TraceInspector:
             "Status": status.upper(),
             "Start Time": start_time,
             "Elapsed": elapsed,
+            **({"Paused": format_elapsed_time(data["paused_time"])} if data.get("paused_time") else {}),
             "Description": graph_description,
             **({"Error": data["error"]} if data.get("error") else {}),
+            **self._control_rows(data, status),
         })
 
         # One pass, so a placeholder name appearing inside trace data is never substituted.
