@@ -97,17 +97,24 @@ async def test_arun_survives_more_runs_than_max_passes_and_resets():
 
 # --- Trace contents ------------------------------------------------------
 
-def test_state_snapshot_is_not_changed_by_later_nodes():
-    """Snapshots were shallow copies, so in-place list changes leaked into them."""
+def test_recorded_state_is_not_changed_by_later_nodes():
+    """Snapshots were once shallow copies, so in-place list changes leaked
+    into them. The recorded state, and each step's update, must stay as they
+    were when recorded."""
+    from orkes.graph import state_at
+
     def append(s: S):
         s["items"].append("x")
         return s
 
     runner = _linear_graph(append).compile()
     runner.run({"n": 0, "items": []})
+    runner.graph_state["items"].append("later")
 
-    node_edge = runner.trace.edges_trace[1]  # node -> END, snapshot taken before `append` ran
-    assert node_edge.state_snapshot["items"] == []
+    assert runner.trace.initial_state["items"] == []
+    assert state_at(runner.trace, 1)["items"] == []          # before `append` ran
+    assert runner.trace.edges_trace[1].state_update == {"append": {"items": ["x"]}}
+    assert state_at(runner.trace, 2) == {"n": 0, "items": ["x"]}
 
 
 def test_function_traces_are_recorded_once_per_traversal():
@@ -294,7 +301,7 @@ class D(TypedDict):
 
 def test_save_and_visualize_with_non_json_state(tmp_path):
     def node(s: D):
-        return s
+        return {"when": datetime.datetime(2026, 1, 2)}
 
     runner = _linear_graph(node, state=D).compile()
     runner.traces_dir = str(tmp_path)
@@ -304,7 +311,8 @@ def test_save_and_visualize_with_non_json_state(tmp_path):
     runner.visualize_trace()
 
     saved = json.loads((tmp_path / f"trace_{runner.run_id}.json").read_text())
-    assert "2026-01-01" in saved["edges_trace"][1]["state_snapshot"]["when"]
+    assert "2026-01-01" in saved["initial_state"]["when"]
+    assert "2026-01-02" in saved["edges_trace"][1]["state_update"]["set"]["when"]
     assert os.path.exists(tmp_path / f"trace_{runner.run_id}_inspector.html")
 
 
@@ -315,12 +323,13 @@ def test_inspector_escapes_trace_data():
     class T(TypedDict):
         text: str
 
-    def node(s: T):
-        return s
-
     payload = "</script><script>alert(1)</script>"
+
+    def node(s: T):
+        return {"text": payload}
+
     runner = _linear_graph(node, state=T, name="<b>graph</b>").compile()
-    runner.run({"text": payload})
+    runner.run({"text": ""})
 
     page = TraceInspector().generate_html(to_dict(runner.trace))
 
@@ -337,10 +346,10 @@ def test_inspector_placeholder_text_in_data_is_not_substituted():
         text: str
 
     def node(s: T):
-        return s
+        return {"text": "JSON_EDGES TITLE_CARD_CONTENT"}
 
     runner = _linear_graph(node, state=T).compile()
-    runner.run({"text": "JSON_EDGES TITLE_CARD_CONTENT"})
+    runner.run({"text": ""})
 
     page = TraceInspector().generate_html(to_dict(runner.trace))
     assert "JSON_EDGES TITLE_CARD_CONTENT" in page

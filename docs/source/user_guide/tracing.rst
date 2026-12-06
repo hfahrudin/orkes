@@ -66,9 +66,9 @@ Each run gets a fresh trace with its own ``run_id``, even when you call
   raised is always kept.
 - ``failed_node``: the node that raised. Inside parallel branches this is the
   node in the branch, not the node that split into branches.
+- ``initial_state``: a copy of the state the run started with.
 - ``final_state``: a copy of the state when the run ended: the run's output,
-  or the state at the failure. Edge snapshots show the state *before* each
-  node, so this is the only place the last node's result appears.
+  or the state at the failure.
 
 **For every edge traversal** (``EdgeTrace``):
 
@@ -77,14 +77,36 @@ Each run gets a fresh trace with its own ``run_id``, even when you call
 - ``elapsed``: how long the whole step took.
 - ``node_elapsed``: how long the node's own function took, without Orkes'
   bookkeeping. ``0.0`` for ``START``, which runs no function.
-- ``state_snapshot``: a deep copy of the state *before* the node ran, so later
-  in-place changes don't alter it.
+- ``state_update``: what the step changed in the state, as
+  ``{"set": {...}, "append": {...}, "remove": [...]}`` with only the parts
+  that apply. ``append`` holds items added to the end of a list, so a growing
+  conversation records one message per step, not the whole history again.
+  Changes made in place (``state["x"].append(...)``) are recorded too.
+- ``meta["branch"]``: inside a parallel branch, the branch it ran in.
 - ``passes_left``: how many more times this edge may be taken before
   ``max_passes`` stops the run.
 - ``llm_traces`` and ``function_traces``: the LLM calls and
   ``@orkes_tracable`` functions made during this step only.
 - ``error``: set on the step that failed, so the failing edge appears in the
   trace even though the run stopped there.
+
+State at Any Step
+-----------------
+
+The trace stores the state once, then only what each step changed. To see
+the state just before a step, replay it with ``state_at``:
+
+.. code-block:: python
+
+   from orkes.graph import state_at
+
+   runner.run(state)
+   before_third = state_at(runner.trace, 2)        # before edges_trace[2] ran
+   end = state_at(runner.trace, len(runner.trace.edges_trace))   # == final_state
+
+It works on a trace loaded from its JSON file too. For a step inside a
+parallel branch it returns the branch's own state, and it includes changes
+made to ``runner.graph_state`` while the run was paused.
 
 Saving and Sending Traces
 -------------------------

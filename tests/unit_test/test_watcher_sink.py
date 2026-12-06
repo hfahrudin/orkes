@@ -688,3 +688,59 @@ def test_a_sink_keeps_working_after_its_thread_stopped(fake_watcher):
     time.sleep(watcher_module.IDLE_EXIT + 0.5)  # the thread stops
     runner.run({"n": 0, "data": {}})            # and starts again
     assert [e["kind"] for e in fake_watcher.events(runner.run_id)] == ["edge", "edge", "edge", "run_end"]
+
+
+# --- state_snapshot rebuilt from the trace's updates -------------------------
+
+class P(TypedDict):
+    log: list
+    n: int
+
+
+def test_snapshots_sent_match_the_state_before_each_edge(fake_watcher):
+    """Traces record only what each step changed; contract 1.0 still gets a
+    full state_snapshot per edge, rebuilt by the sink, including inside
+    parallel branches (whose parent edge is recorded after them) and after
+    an edit made while paused."""
+    from orkes.graph import state_at
+    from orkes.pilot import pause
+
+    def step(name, pauses=False):
+        def node(state):
+            state["log"].append(name)
+            state["n"] += 1
+            if pauses:
+                pause("look")
+            return state
+        return node
+
+    def merge(state, branch_results):
+        state["log"] = state["log"] + [x for r in branch_results.values() for x in r["log"]]
+        return state
+
+    sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
+    graph = OrkesGraph(P, name="parallel", trace_sinks=[sink])
+    graph.add_node("fork", step("fork", pauses=True))
+    graph.add_node("x", step("x"))
+    graph.add_node("y", step("y"))
+    graph.add_node("merge", merge)
+    graph.add_edge(graph.START, "fork")
+    graph.add_parallel_edges("fork", ["x", "y"], "merge")
+    graph.add_edge("x", "merge")
+    graph.add_edge("y", "merge")
+    graph.add_edge("merge", graph.END)
+    runner = graph.compile()
+
+    runner.run({"log": [], "n": 0})
+    runner.graph_state["n"] = 100                      # edit while paused
+    runner.resume()
+
+    _validate(fake_watcher.bodies)
+    edges = [e for e in fake_watcher.events() if e["kind"] == "edge"]
+    assert [e["edge_run_number"] for e in edges] == sorted(e["edge_run_number"] for e in edges)
+    by_number = {e.edge_run_number: i for i, e in enumerate(runner.trace.edges_trace)}
+    for event in edges:
+        assert "state_update" not in event
+        assert event["state_snapshot"] == state_at(runner.trace, by_number[event["edge_run_number"]])
+    merge_event = next(e for e in edges if e["from_node"] == "merge")
+    assert merge_event["state_snapshot"]["n"] == 100

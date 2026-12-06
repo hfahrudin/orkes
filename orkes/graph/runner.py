@@ -13,6 +13,7 @@ from orkes.shared.schema import to_dict, to_json
 from orkes.graph.unit import _EndNode, _StartNode, AggregationNode
 from orkes.visualizer.generator import TraceInspector
 from orkes.shared.context import trace_var, edge_id_var, edge_trace_var, run_var
+from orkes.graph.trace_state import diff_state
 
 logger = logging.getLogger("orkes")
 
@@ -134,6 +135,11 @@ class GraphRunner:
         # runners and sequential runs never share counters.
         self._edge_passes: Dict[str, int] = {}
         self._failed_node: Optional[str] = None
+        # Private copy of the state as the trace records it so far; each
+        # edge's `state_update` is the difference from it.
+        self._reference: Optional[Dict] = None
+        # Entry nodes of the parallel branches being run, outermost first.
+        self._branch_path: list = []
         self.trace_sinks = list(trace_sinks or [])
         # Run control (orkes.pilot). `status` is IDLE until the first run.
         self.status = "IDLE"
@@ -198,9 +204,15 @@ class GraphRunner:
         self._active_source = None
         # Copy so the caller's dict isn't modified in place.
         self.graph_state = dict(invoke_state)
+        self._branch_path = []
+        self._reference = None
         if self.traced:
             self.trace = self._new_trace()
             self.trace.start_time = time.time()
+            self._reference = _snapshot(self.graph_state)
+            # Shares values with the reference, which replaces values and
+            # never changes them in place.
+            self.trace.initial_state = dict(self._reference)
 
     def _end_run(self, status: str, error: Optional[BaseException] = None) -> None:
         """Records the final status, state, error and elapsed time of a traced run."""
@@ -270,6 +282,7 @@ class GraphRunner:
         self.status = "STOPPED"
         self.stop_reason, self.stop_source = reason, source
         self._cursor = None
+        self._record_pause_edit()
         self._pause_entry = None
         if self.traced:
             self.trace.paused_time += time.time() - self._paused_at
@@ -374,6 +387,7 @@ class GraphRunner:
             trace.elapsed_time = self._paused_at - trace.start_time
             if self._pause_entry is not None:
                 self._pause_entry["at"] = self._paused_at
+                self._pause_entry["after_edge"] = self.run_number
             self._pause_delivered.clear()
             if self.auto_save_trace:
                 self.save_run_trace()
@@ -506,6 +520,7 @@ class GraphRunner:
                     f"resume() needs a paused run; this runner's status is {self.status}."
                 )
             now = time.time()
+            self._record_pause_edit()
             if self.traced:
                 self.trace.paused_time += now - self._paused_at
                 self.trace.status = "RUNNING"
@@ -517,6 +532,21 @@ class GraphRunner:
             self.status = "RUNNING"
             cursor, self._cursor = self._cursor, None
         return self.nodes_pool[cursor].edge
+
+    def _record_pause_edit(self) -> None:
+        """Records changes made to `graph_state` while paused, as the pause
+        entry's `state_edit`, so replaying the trace includes them. Caller
+        holds `_lock`."""
+        if not self.traced or self._pause_entry is None:
+            return
+        edit = diff_state(self._reference, self.graph_state)
+        if edit:
+            self._pause_entry["state_edit"] = edit
+
+    def _record_update(self, edge_trace) -> None:
+        """Records what changed in the state since the last record as the
+        edge's `state_update`."""
+        edge_trace.state_update = diff_state(self._reference, self.graph_state)
 
     def _notify_sinks(self, method: str, *args) -> None:
         """Calls `method` on every trace sink. A failing sink is logged and
@@ -571,13 +601,14 @@ class GraphRunner:
             template,
             to_node=list(template.to_node) if isinstance(template.to_node, list) else template.to_node,
             meta=dict(template.meta),
-            state_snapshot={},
+            state_update={},
             function_traces=[],
             llm_traces=[],
         )
         edge_trace.edge_run_number = self.run_number
         edge_trace.passes_left = edge.max_passes - passes
-        edge_trace.state_snapshot = _snapshot(input_state)
+        if self._branch_path:
+            edge_trace.meta["branch"] = "/".join(self._branch_path)
         if isinstance(edge.from_node.node, _StartNode):
             edge_trace.node_elapsed = 0.0  # START runs no function
         return edge_trace
@@ -810,12 +841,20 @@ class GraphRunner:
         for to_node_item in current_edge.to_nodes:
             branch_start_edge = self.nodes_pool[to_node_item.node.name].edge
             outer_graph_state = self.graph_state
+            outer_reference = self._reference
             self.graph_state = copy.deepcopy(base_state)
+            if self.traced:
+                # base_state is private and never changed, so the branch's
+                # reference can share its values.
+                self._reference = dict(base_state)
+            self._branch_path.append(to_node_item.node.name)
             try:
                 self.traverse_graph(branch_start_edge, self.graph_state.copy(), stop_node_name=current_edge.aggregation_node.node.name)
                 branch_results[to_node_item.node.name] = self.graph_state
             finally:
+                self._branch_path.pop()
                 self.graph_state = outer_graph_state
+                self._reference = outer_reference
 
         return branch_results
 
@@ -844,12 +883,20 @@ class GraphRunner:
         for to_node_item in current_edge.to_nodes:
             branch_start_edge = self.nodes_pool[to_node_item.node.name].edge
             outer_graph_state = self.graph_state
+            outer_reference = self._reference
             self.graph_state = copy.deepcopy(base_state)
+            if self.traced:
+                # base_state is private and never changed, so the branch's
+                # reference can share its values.
+                self._reference = dict(base_state)
+            self._branch_path.append(to_node_item.node.name)
             try:
                 await self.atraverse_graph(branch_start_edge, self.graph_state.copy(), stop_node_name=current_edge.aggregation_node.node.name)
                 branch_results[to_node_item.node.name] = self.graph_state
             finally:
+                self._branch_path.pop()
                 self.graph_state = outer_graph_state
+                self._reference = outer_reference
 
         return branch_results
 
@@ -891,6 +938,7 @@ class GraphRunner:
                 edge_trace = None
                 edge_trace_token = None
                 start = None
+                recorded = False
                 if self.traced:
                     edge_trace = self._new_edge_trace(current_edge, passes, input_state)
                     start = time.time()
@@ -937,6 +985,10 @@ class GraphRunner:
                             # Record the parallel branch starting points in the trace
                             edge_trace.to_node = [node_item.node.name for node_item in current_edge.to_nodes]
                             edge_trace.meta["aggregation_node"] = current_edge.aggregation_node.node.name
+                            # The fork node's change, recorded before the
+                            # branches start from it.
+                            self._record_update(edge_trace)
+                            recorded = True
 
                         self._pending_branch_results = await self._arun_parallel_branches(current_edge)
 
@@ -953,6 +1005,8 @@ class GraphRunner:
                 finally:
                     if self.traced:
                         edge_trace_var.reset(edge_trace_token)
+                        if not recorded:
+                            self._record_update(edge_trace)
                         # Recorded even on failure, so the failing edge shows in the trace.
                         edge_trace.elapsed = time.time() - start
                         self.trace.edges_trace.append(edge_trace)
@@ -1092,6 +1146,7 @@ class GraphRunner:
                 start = time.time()
                 edge_trace.started_at = start
                 edge_trace_token = edge_trace_var.set(edge_trace)
+                recorded = False
                 try:
                     if current_edge.edge_type == "__forward__":
                         if not isinstance(current_node, _StartNode):
@@ -1127,6 +1182,10 @@ class GraphRunner:
                         # Record the parallel branch starting points in the trace
                         edge_trace.to_node = [node_item.node.name for node_item in current_edge.to_nodes]
                         edge_trace.meta["aggregation_node"] = current_edge.aggregation_node.node.name
+                        # The fork node's change, recorded before the branches
+                        # start from it.
+                        self._record_update(edge_trace)
+                        recorded = True
 
                         self._pending_branch_results = self._run_parallel_branches(current_edge)
 
@@ -1141,6 +1200,8 @@ class GraphRunner:
                     raise
                 finally:
                     edge_trace_var.reset(edge_trace_token)
+                    if not recorded:
+                        self._record_update(edge_trace)
                     # Recorded even on failure, so the failing edge shows in the trace.
                     edge_trace.elapsed = time.time() - start
                     self.trace.edges_trace.append(edge_trace)

@@ -24,6 +24,7 @@ from orkes.exporters import TraceSink
 from orkes.graph.schema import EdgeTrace, TracesSchema
 from orkes.shared.context import trace_var
 from orkes.shared.schema import to_dict
+from orkes.graph.trace_state import _Replay
 
 logger = logging.getLogger("orkes.watcher")
 
@@ -88,7 +89,10 @@ class _Run:
         self.run_id = run_id
         self.graph_name = graph_name
         self.first: Optional[dict] = None  # graph_description + nodes, sent once
-        self.edges: List[EdgeTrace] = []
+        # Each edge with the state before it, rebuilt from the trace's
+        # updates: contract 1.0 expects a full `state_snapshot` per edge.
+        self.edges: List[tuple] = []
+        self.replay: Optional[_Replay] = None
         self.end: Optional[dict] = None
         self.end_taken = False
         self.done = threading.Event()  # set once the run_end batch was sent or dropped
@@ -136,6 +140,7 @@ class WatcherSink(TraceSink):
         with self._cond:
             run = self._get_run(trace.run_id, trace.graph_name)
             run.first = {"graph_description": trace.graph_description, "nodes": list(trace.nodes_trace)}
+            run.replay = _Replay(trace.initial_state, trace.pauses)
             self._cond.notify()
         self._ensure_worker()
 
@@ -150,8 +155,13 @@ class WatcherSink(TraceSink):
                     run.warned_full = True
                     logger.warning("Watcher queue is full (%d events); dropping events of run %s", MAX_QUEUED_EVENTS, run.run_id)
                 return
-            run.edges.append(edge_trace)
-            self._queued += 1
+            if run.replay is None:
+                run.replay = _Replay(trace.initial_state, trace.pauses)
+            # A parallel edge is recorded after its branches; the replay
+            # holds branch edges back until it can rebuild their state.
+            ready = run.replay.push(edge_trace)
+            run.edges.extend(ready)
+            self._queued += len(ready)
             if len(run.edges) >= FLUSH_EVENTS:
                 self._cond.notify()
         self._ensure_worker()
@@ -161,6 +171,10 @@ class WatcherSink(TraceSink):
             return
         with self._cond:
             run = self._get_run(trace.run_id, trace.graph_name)
+            if run.replay is not None:
+                rest = run.replay.drain()
+                run.edges.extend(rest)
+                self._queued += len(rest)
             run.end = {
                 "kind": "run_end",
                 "status": trace.status,
@@ -326,8 +340,9 @@ class WatcherSink(TraceSink):
             self._post(session, run, head[:-1] + ', "nodes": ' + nodes_json + "}")
 
         events = []
-        for edge in edges:
-            event = self._redacted({"kind": "edge", **to_dict(edge)})
+        for edge, state_before in edges:
+            event = self._redacted({"kind": "edge", **to_dict(edge, exclude=("state_update",)),
+                                    "state_snapshot": to_dict(state_before)})
             if event is not None:
                 events.append(_object_json(event))
         if end is not None:

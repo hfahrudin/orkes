@@ -100,9 +100,15 @@ class EdgeTrace:
         edge_type (str | None): Type of edge (e.g., "__forward__", "__conditional__").
         elapsed (float): Elapsed time in seconds since the start of the run when
             this edge was traversed.
-        state_snapshot (dict): Snapshot of relevant runtime state at the moment
-            the edge was traversed.
+        state_update (dict): What the step changed in the state, as
+            `{"set": {key: value}, "append": {key: [items]}, "remove": [keys]}`
+            with only the parts that apply (`{}` if nothing changed).
+            `append` holds items added to the end of a list. Use
+            `orkes.graph.state_at(trace, i)` for the state before a step.
         meta (dict): Additional metadata associated with this edge traversal.
+            `meta["branch"]` names the parallel branch the step ran in (its
+            entry node; "outer/inner" when nested); its `state_update`
+            applies to that branch's own state.
         llm_traces (list[LLMTraceSchema]): A list of LLM traces that occurred
                                            during this edge's execution.
         function_traces (list[FunctionTraceSchema]): A list of function traces
@@ -122,7 +128,7 @@ class EdgeTrace:
     passes_left: int
     edge_type: Union[str, None]
     elapsed: float
-    state_snapshot: dict = field(default_factory=dict)
+    state_update: dict = field(default_factory=dict)
     meta: dict
     function_traces: List[FunctionTraceSchema] = field(default_factory=list)
     llm_traces: List[LLMTraceSchema] = field(default_factory=list)
@@ -157,6 +163,9 @@ class TracesSchema:
             8 KB), or None if it finished.
         failed_node (str | None): The source node of the edge in progress when
             the run failed, or None if it finished.
+        initial_state (dict | None): The state the run started with. Each
+            edge's `state_update` applies on top of it; `state_at()` replays
+            them.
         final_state (dict | None): The graph state when the run ended (the
             run's output, or the state at the failure or stop). While paused,
             the state so far. None while running.
@@ -175,7 +184,10 @@ class TracesSchema:
             `{at, reason, source, resumed_at, ignored}`. `ignored` is True for
             a request that never took effect (a second request before the
             first took effect, one overruled by a stop, or one made in the
-            last node); those have no `resumed_at`.
+            last node); those have no `resumed_at`. A pause that took effect
+            also has `after_edge` (the `edge_run_number` of the last edge
+            before it) and, if `graph_state` was changed while paused,
+            `state_edit` (same format as `state_update`).
     """
     graph_name: str
     graph_description: str
@@ -187,6 +199,7 @@ class TracesSchema:
     edges_trace: list[EdgeTrace]
     error: Optional[str] = None
     failed_node: Optional[str] = None
+    initial_state: Optional[dict] = None
     final_state: Optional[dict] = None
     stop_reason: Any = None
     stop_source: Optional[str] = None
