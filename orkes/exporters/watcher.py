@@ -24,7 +24,7 @@ from orkes.exporters import TraceSink
 from orkes.graph.schema import EdgeTrace, TracesSchema
 from orkes.shared.context import trace_var
 from orkes.shared.schema import to_dict
-from orkes.graph.trace_state import _Replay
+from orkes.graph.trace_state import _Replay, _CallReplay
 
 logger = logging.getLogger("orkes.watcher")
 
@@ -93,6 +93,7 @@ class _Run:
         # updates: contract 1.0 expects a full `state_snapshot` per edge.
         self.edges: List[tuple] = []
         self.replay: Optional[_Replay] = None
+        self.calls = _CallReplay()
         self.end: Optional[dict] = None
         self.end_taken = False
         self.done = threading.Event()  # set once the run_end batch was sent or dropped
@@ -159,7 +160,7 @@ class WatcherSink(TraceSink):
                 run.replay = _Replay(trace.initial_state, trace.pauses)
             # A parallel edge is recorded after its branches; the replay
             # holds branch edges back until it can rebuild their state.
-            ready = run.replay.push(edge_trace)
+            ready = [self._for_contract_1_0(run, edge, before) for edge, before in run.replay.push(edge_trace)]
             run.edges.extend(ready)
             self._queued += len(ready)
             if len(run.edges) >= FLUSH_EVENTS:
@@ -172,7 +173,7 @@ class WatcherSink(TraceSink):
         with self._cond:
             run = self._get_run(trace.run_id, trace.graph_name)
             if run.replay is not None:
-                rest = run.replay.drain()
+                rest = [self._for_contract_1_0(run, edge, before) for edge, before in run.replay.drain()]
                 run.edges.extend(rest)
                 self._queued += len(rest)
             run.end = {
@@ -186,6 +187,21 @@ class WatcherSink(TraceSink):
             self._cond.notify()
         self._ensure_worker()
         run.done.wait(END_WAIT)
+
+    @staticmethod
+    def _for_contract_1_0(run: _Run, edge: EdgeTrace, state_before: dict) -> tuple:
+        """Contract 1.0 expects each edge with the full state before it and
+        each LLM call with every message it was sent; traces record only
+        what changed, so both are rebuilt here, in edge order."""
+        llm_traces = []
+        for call in edge.llm_traces:
+            messages, tools = run.calls.add(call)
+            item = to_dict(call)
+            if messages is not None:
+                item["messages"] = {"messages": messages}
+            item["tools"] = tools
+            llm_traces.append(item)
+        return edge, state_before, llm_traces
 
     # --- queue ----------------------------------------------------------------
 
@@ -340,9 +356,9 @@ class WatcherSink(TraceSink):
             self._post(session, run, head[:-1] + ', "nodes": ' + nodes_json + "}")
 
         events = []
-        for edge, state_before in edges:
-            event = self._redacted({"kind": "edge", **to_dict(edge, exclude=("state_update",)),
-                                    "state_snapshot": to_dict(state_before)})
+        for edge, state_before, llm_traces in edges:
+            event = self._redacted({"kind": "edge", **to_dict(edge, exclude=("state_update", "llm_traces")),
+                                    "state_snapshot": to_dict(state_before), "llm_traces": llm_traces})
             if event is not None:
                 events.append(_object_json(event))
         if end is not None:

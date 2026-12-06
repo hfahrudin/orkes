@@ -47,15 +47,23 @@ class LLMTraceSchema:
     Represents the input and output of an LLM interaction for tracking purposes.
 
     Attributes:
-        messages (OrkesMessagesSchema): The messages sent to the LLM.
-        tools (Optional[List[Dict]]): The tools provided to the LLM.
+        call_number (int | None): The call's number within the run (1, 2, ...),
+            in the order calls were made.
+        messages (dict): What the call was sent, depending on the client's
+            `trace_messages`: `{"messages": [...]}` with every message
+            (`"full"`); `{"messages": [new ones], "from_call": n, "keep": k}`,
+            meaning the first `k` messages of call `n` followed by these
+            (`"new"`, the default); or `{"count": n}` (`"none"`). Use
+            `orkes.graph.llm_messages_at(trace, call_number)` for the full list.
+        tools (list[dict] | dict | None): The tools provided to the LLM, or
+            `{"same_as_call": n}` when they're the same as call `n`'s.
         parsed_response (RequestSchema): The parsed response from the LLM.
-        edge_id (Optional[str]): The ID of the graph edge that triggered this interaction.
         model (str): The name of the model used.
         settings (Optional[Dict]): Any additional settings used for the request.
     """
-    messages: OrkesMessagesSchema
-    tools: Optional[List[Dict]] = None
+    call_number: Optional[int] = None
+    messages: dict
+    tools: Union[List[Dict], Dict, None] = None
     parsed_response: RequestSchema
     model: str
     settings: Optional[Dict] = None

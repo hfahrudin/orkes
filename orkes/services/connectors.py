@@ -5,8 +5,9 @@ from dataclasses import is_dataclass
 from orkes.services.strategies import LLMProviderStrategy, OpenAIStyleStrategy, AnthropicStrategy, GoogleGeminiStrategy
 from orkes.services.schema import LLMInterface, OrkesToolSchema
 from orkes.shared.schema import OrkesMessagesSchema, to_dict
-from orkes.shared.context import edge_trace_var
+from orkes.shared.context import edge_trace_var, run_var
 from orkes.graph.schema import LLMTraceSchema
+from orkes.graph.trace_state import check_trace_messages, _copy
 from orkes.shared.schema import RequestSchema
 from orkes.shared.utils import callable_to_orkes_tool_schema
 
@@ -26,6 +27,8 @@ class LLMConfig:
                                        all requests, such as temperature and max_tokens.
         timeout (float): Seconds to wait for the provider to connect or send data
                          before giving up, so a stuck provider can't hang a graph.
+        trace_messages (str): How much of each call's messages a traced run
+                         records: "new", "full" or "none".
     """
     def __init__(
         self,
@@ -34,7 +37,8 @@ class LLMConfig:
         model: str,
         extra_headers: Optional[Dict[str, str]] = None,
         default_params: Optional[Dict[str, Any]] = None,
-        timeout: float = 600.0
+        timeout: float = 600.0,
+        trace_messages: str = "new"
     ):
         """Initializes the LLMConfig object.
 
@@ -50,6 +54,13 @@ class LLMConfig:
             timeout (float, optional): Seconds to wait for the provider to connect
                 or send data. Defaults to 600 (10 minutes), since a non-streaming
                 reply sends nothing until it is complete.
+            trace_messages (str, optional): How much of each call's messages a
+                traced run records. "new" (default): only the messages added
+                since an earlier call in the run, which keeps the trace small
+                when a conversation grows call by call. "full": every message
+                of every call. "none": only how many messages were sent, for
+                prompts that shouldn't be stored. `orkes.graph.llm_messages_at()`
+                rebuilds what a call was sent.
         """
         self.api_key = api_key
         self.base_url = base_url.rstrip('/')
@@ -59,6 +70,7 @@ class LLMConfig:
             default_params = {"temperature": 0.7, "max_tokens": 1024}
         self.default_params = default_params
         self.timeout = timeout
+        self.trace_messages = check_trace_messages(trace_messages)
 
 
 class UniversalLLMClient(LLMInterface):
@@ -92,7 +104,36 @@ class UniversalLLMClient(LLMInterface):
             settings.update(overrides)
         return settings
 
-    def send_message(self, messages: OrkesMessagesSchema, endpoint: str = None, tools: Optional[list[OrkesToolSchema | Callable]] = None, connection: Optional[Any] = None, **kwargs) -> Dict:
+    def _record_call(self, edge_trace, messages, processed_tools, parsed_response, settings, trace_messages) -> None:
+        """Adds this call to the current edge's trace. Records copies, so
+        later changes to the caller's messages don't change the record."""
+        mode = check_trace_messages(trace_messages or self.config.trace_messages)
+        message_list = messages.messages if isinstance(messages, OrkesMessagesSchema) else list(messages)
+        message_dicts = [to_dict(m) for m in message_list]
+        # Record the tool schemas sent, not the raw callables (which aren't
+        # valid trace data).
+        tools = [
+            to_dict(t, exclude=("function",)) if is_dataclass(t) else t
+            for t in processed_tools
+        ] or None
+        runner = run_var.get()
+        log = getattr(runner, "_llm_log", None)
+        if log is not None:
+            number, recorded, tools = log.record(message_dicts, tools, mode)
+        else:
+            number = None
+            recorded = {"count": len(message_dicts)} if mode == "none" else {"messages": _copy(message_dicts)}
+            tools = _copy(tools)
+        edge_trace.llm_traces.append(LLMTraceSchema(
+            call_number=number,
+            messages=recorded,
+            tools=tools,
+            parsed_response=parsed_response,
+            model=self.config.model,
+            settings=_copy(settings),
+        ))
+
+    def send_message(self, messages: OrkesMessagesSchema, endpoint: str = None, tools: Optional[list[OrkesToolSchema | Callable]] = None, connection: Optional[Any] = None, trace_messages: Optional[str] = None, **kwargs) -> Dict:
         """Sends a synchronous request to the LLM provider.
 
         Args:
@@ -103,6 +144,8 @@ class UniversalLLMClient(LLMInterface):
                 LLM. Defaults to None.
             connection (Optional[Any], optional): The connection object from a web server,
                 which can be used to check for client disconnection. Defaults to None.
+            trace_messages (str, optional): Overrides the client's
+                `trace_messages` for this call ("new", "full" or "none").
             **kwargs: Additional parameters to override the default settings.
 
         Returns:
@@ -148,26 +191,14 @@ class UniversalLLMClient(LLMInterface):
         parsed_response = self.provider.parse_response(data)
 
         if edge_trace:
-            llm_trace = LLMTraceSchema(
-                messages=messages,
-                # Record the tool schemas sent, not the raw callables (which
-                # aren't valid trace data and made this call fail).
-                tools=[
-                    to_dict(t, exclude=("function",)) if is_dataclass(t) else t
-                    for t in processed_tools
-                ] or None,
-                parsed_response=parsed_response,
-                model=self.config.model,
-                settings=settings
-            )
-            edge_trace.llm_traces.append(llm_trace)
+            self._record_call(edge_trace, messages, processed_tools, parsed_response, settings, trace_messages)
 
         return {
             "raw": data,
             "content": to_dict(parsed_response)
         }
 
-    async def stream_message(self, messages: OrkesMessagesSchema, endpoint: str = None, tools: Optional[list[OrkesToolSchema | Callable]] = None, connection: Optional[Any] = None, **kwargs) -> AsyncGenerator[str, None]:
+    async def stream_message(self, messages: OrkesMessagesSchema, endpoint: str = None, tools: Optional[list[OrkesToolSchema | Callable]] = None, connection: Optional[Any] = None, trace_messages: Optional[str] = None, **kwargs) -> AsyncGenerator[str, None]:
         """Sends an asynchronous request to the LLM provider and streams the response.
 
         Args:
@@ -178,6 +209,8 @@ class UniversalLLMClient(LLMInterface):
                 LLM. Defaults to None.
             connection (Optional[Any], optional): The connection object from a web server,
                 which can be used to check for client disconnection. Defaults to None.
+            trace_messages (str, optional): Overrides the client's
+                `trace_messages` for this call ("new", "full" or "none").
             **kwargs: Additional parameters to override the default settings.
 
         Yields:
@@ -237,16 +270,11 @@ class UniversalLLMClient(LLMInterface):
         finally:
             # Recorded even if the stream stops early, with the text received so far.
             if edge_trace and chunks:
-                edge_trace.llm_traces.append(LLMTraceSchema(
-                    messages=messages,
-                    tools=[
-                        to_dict(t, exclude=("function",)) if is_dataclass(t) else t
-                        for t in processed_tools
-                    ] or None,
-                    parsed_response=RequestSchema(content_type="message", content="".join(chunks)),
-                    model=self.config.model,
-                    settings=settings
-                ))
+                self._record_call(
+                    edge_trace, messages, processed_tools,
+                    RequestSchema(content_type="message", content="".join(chunks)),
+                    settings, trace_messages,
+                )
 
     def health_check(self, endpoint: str = "/models") -> bool:
         """Performs a health check on the LLM provider.
@@ -273,7 +301,7 @@ class LLMFactory:
     providers, such as vLLM, OpenAI, Anthropic, and Google Gemini.
     """
     @staticmethod
-    def create_vllm(url: str, model: str, api_key: str = "EMPTY", base_url: str = None) -> UniversalLLMClient:
+    def create_vllm(url: str, model: str, api_key: str = "EMPTY", base_url: str = None, trace_messages: str = "new") -> UniversalLLMClient:
         """Creates a client for a vLLM-compatible server.
 
         Args:
@@ -282,6 +310,8 @@ class LLMFactory:
             api_key (str, optional): The API key to use. Defaults to "EMPTY".
             base_url (str, optional): The base URL of the API. If not provided, it will
                 be inferred from the `url`.
+            trace_messages (str, optional): How much of each call's messages
+                traced runs record: "new" (default), "full" or "none". See `LLMConfig`.
 
         Returns:
             UniversalLLMClient: A client configured for the vLLM server.
@@ -289,12 +319,13 @@ class LLMFactory:
         config = LLMConfig(
             api_key=api_key,
             base_url=base_url or url,
-            model=model
+            model=model,
+            trace_messages=trace_messages
         )
         return UniversalLLMClient(config, OpenAIStyleStrategy())
 
     @staticmethod
-    def create_openai(api_key: str, model: str = "gpt-4", base_url: str = "https://api.openai.com/v1") -> UniversalLLMClient:
+    def create_openai(api_key: str, model: str = "gpt-4", base_url: str = "https://api.openai.com/v1", trace_messages: str = "new") -> UniversalLLMClient:
         """Creates a client for the OpenAI API.
 
         Args:
@@ -302,6 +333,8 @@ class LLMFactory:
             model (str, optional): The name of the model to use. Defaults to "gpt-4".
             base_url (str, optional): The base URL of the OpenAI API. Defaults to
                 "https://api.openai.com/v1".
+            trace_messages (str, optional): How much of each call's messages
+                traced runs record: "new" (default), "full" or "none". See `LLMConfig`.
 
         Returns:
             UniversalLLMClient: A client configured for the OpenAI API.
@@ -312,12 +345,13 @@ class LLMFactory:
             api_key=api_key,
             base_url=base_url,
             model=model,
-            default_params={"max_completion_tokens": 1024}
+            default_params={"max_completion_tokens": 1024},
+            trace_messages=trace_messages
         )
         return UniversalLLMClient(config, OpenAIStyleStrategy())
 
     @staticmethod
-    def create_anthropic(api_key: str, model: str = "claude-opus-5-5", base_url: str = "https://api.anthropic.com/v1") -> UniversalLLMClient:
+    def create_anthropic(api_key: str, model: str = "claude-opus-5-5", base_url: str = "https://api.anthropic.com/v1", trace_messages: str = "new") -> UniversalLLMClient:
         """Creates a client for the Anthropic API.
 
         Args:
@@ -326,6 +360,8 @@ class LLMFactory:
                 "claude-opus-5-5".
             base_url (str, optional): The base URL of the Anthropic API. Defaults to
                 "https://api.anthropic.com/v1".
+            trace_messages (str, optional): How much of each call's messages
+                traced runs record: "new" (default), "full" or "none". See `LLMConfig`.
 
         Returns:
             UniversalLLMClient: A client configured for the Anthropic API.
@@ -336,12 +372,13 @@ class LLMFactory:
             api_key=api_key,
             base_url=base_url,
             model=model,
-            default_params={"max_tokens": 16000}
+            default_params={"max_tokens": 16000},
+            trace_messages=trace_messages
         )
         return UniversalLLMClient(config, AnthropicStrategy())
 
     @staticmethod
-    def create_gemini(api_key: str, model: str = "gemini-2.0-flash", base_url: str = "https://generativelanguage.googleapis.com/v1beta") -> UniversalLLMClient:
+    def create_gemini(api_key: str, model: str = "gemini-2.0-flash", base_url: str = "https://generativelanguage.googleapis.com/v1beta", trace_messages: str = "new") -> UniversalLLMClient:
         """Creates a client for the Google Gemini API.
 
         Args:
@@ -350,6 +387,8 @@ class LLMFactory:
                 "gemini-2.0-flash".
             base_url (str, optional): The base URL of the Google Gemini API. Defaults to
                 "https://generativelanguage.googleapis.com/v1beta".
+            trace_messages (str, optional): How much of each call's messages
+                traced runs record: "new" (default), "full" or "none". See `LLMConfig`.
 
         Returns:
             UniversalLLMClient: A client configured for the Google Gemini API.
@@ -357,6 +396,7 @@ class LLMFactory:
         config = LLMConfig(
             api_key=api_key,
             base_url=base_url,
-            model=model
+            model=model,
+            trace_messages=trace_messages
         )
         return UniversalLLMClient(config, GoogleGeminiStrategy())

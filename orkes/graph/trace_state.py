@@ -219,3 +219,142 @@ def state_at(trace, index: int) -> Dict:
         if ready is target:
             return _copy_state(before)
     raise IndexError(f"edge {index} could not be replayed")
+
+
+# --- LLM calls ----------------------------------------------------------------
+
+TRACE_MESSAGES_MODES = ("new", "full", "none")
+
+# How many earlier calls a call's messages are matched against. More than
+# one, so a run that alternates two conversations (an agent and a router,
+# say) still records each one compactly.
+_MATCH_WINDOW = 8
+
+
+def check_trace_messages(mode: str) -> str:
+    """Validates a `trace_messages` value."""
+    if mode not in TRACE_MESSAGES_MODES:
+        raise ValueError(f"trace_messages must be one of {TRACE_MESSAGES_MODES}, got {mode!r}")
+    return mode
+
+
+class _MessageLog:
+    """Numbers a run's LLM calls and records what each one was sent.
+
+    `"full"` records a copy of every message; `"new"` records only the
+    messages added since an earlier call whose messages this call's start
+    with (`from_call`, `keep`); `"none"` records only the count. Tools equal
+    to the previous call's are recorded as `{"same_as_call": n}`. Safe to use
+    from several threads (a node making calls in parallel).
+    """
+
+    def __init__(self):
+        import threading  # imported here: only traced runs build one
+
+        self._lock = threading.Lock()
+        self._count = 0
+        # (call number, messages as recorded, in full) for recent calls with content.
+        self._recent: List[Tuple[int, List]] = []
+        self._last_tools: Optional[Tuple[int, Any]] = None
+
+    def record(self, messages: List[Dict], tools: Optional[List], mode: str) -> Tuple[int, Dict, Any]:
+        """Returns `(call_number, messages_record, tools_record)`.
+        `messages` are plain dicts; only what's recorded is copied."""
+        with self._lock:
+            self._count += 1
+            number = self._count
+            tools_record = self._tools_record(number, tools)
+            if mode == "none":
+                return number, {"count": len(messages)}, tools_record
+            if mode == "new":
+                base = self._longest_prefix(messages)
+                if base is not None:
+                    base_number, base_messages = base
+                    keep = len(base_messages)
+                    new = _copy(messages[keep:])
+                    self._remember(number, base_messages + new)
+                    return number, {"messages": new, "from_call": base_number, "keep": keep}, tools_record
+            recorded = _copy(list(messages))
+            self._remember(number, recorded)
+            return number, {"messages": recorded}, tools_record
+
+    def _longest_prefix(self, messages: List) -> Optional[Tuple[int, List]]:
+        best = None
+        for number, earlier in reversed(self._recent):
+            if (earlier and len(earlier) <= len(messages)
+                    and (best is None or len(earlier) > len(best[1]))
+                    and _same(messages[:len(earlier)], earlier)):
+                best = (number, earlier)
+        return best
+
+    def _remember(self, number: int, recorded: List) -> None:
+        self._recent.append((number, recorded))
+        del self._recent[:-_MATCH_WINDOW]
+
+    def _tools_record(self, number: int, tools: Optional[List]):
+        if tools is None:
+            return None
+        if self._last_tools is not None and _same(self._last_tools[1], tools):
+            return {"same_as_call": self._last_tools[0]}
+        tools = _copy(tools)
+        self._last_tools = (number, tools)
+        return tools
+
+
+class _CallReplay:
+    """Rebuilds what each LLM call was sent, given the calls in order."""
+
+    def __init__(self):
+        self.messages: Dict[int, Optional[List]] = {}
+        self.tools: Dict[int, Any] = {}
+
+    def add(self, llm_trace) -> Tuple[Optional[List], Any]:
+        """Returns `(messages, tools)` for this call: the full lists, or None
+        where they weren't recorded (`trace_messages="none"`, or an earlier
+        call that isn't available)."""
+        number = _get(llm_trace, "call_number")
+        record = _get(llm_trace, "messages")
+        messages = None
+        if isinstance(record, dict) and "messages" in record:
+            new = list(record["messages"] or [])
+            if "from_call" in record:
+                base = self.messages.get(record["from_call"])
+                messages = None if base is None else base[:record.get("keep", 0)] + new
+            else:
+                messages = new
+        elif isinstance(record, list):
+            messages = list(record)
+        tools = _get(llm_trace, "tools")
+        if isinstance(tools, dict) and "same_as_call" in tools:
+            tools = self.tools.get(tools["same_as_call"])
+        if number is not None:
+            self.messages[number] = messages
+            self.tools[number] = tools
+        return messages, tools
+
+
+def _llm_calls(trace) -> List:
+    calls = [call for edge in (_get(trace, "edges_trace") or []) for call in (_get(edge, "llm_traces") or [])]
+    return sorted(calls, key=lambda c: _get(c, "call_number") or 0)
+
+
+def llm_messages_at(trace, call_number: int) -> Optional[List[Dict]]:
+    """The messages LLM call `call_number` of this run was sent, in full.
+
+    Rebuilds calls recorded with `trace_messages="new"` from the earlier
+    calls they extend. Works on a `TracesSchema` or a trace loaded from its
+    JSON file.
+
+    Returns:
+        A new list of message dicts, or None if the call was recorded with
+        `trace_messages="none"`.
+
+    Raises:
+        KeyError: If the run has no call with that number.
+    """
+    replay = _CallReplay()
+    for call in _llm_calls(trace):
+        messages, _ = replay.add(call)
+        if _get(call, "call_number") == call_number:
+            return None if messages is None else copy.deepcopy(messages)
+    raise KeyError(f"no LLM call number {call_number} in this trace")

@@ -13,7 +13,7 @@ from orkes.shared.schema import to_dict, to_json
 from orkes.graph.unit import _EndNode, _StartNode, AggregationNode
 from orkes.visualizer.generator import TraceInspector
 from orkes.shared.context import trace_var, edge_id_var, edge_trace_var, run_var
-from orkes.graph.trace_state import diff_state
+from orkes.graph.trace_state import diff_state, _MessageLog
 
 logger = logging.getLogger("orkes")
 
@@ -138,6 +138,8 @@ class GraphRunner:
         # Private copy of the state as the trace records it so far; each
         # edge's `state_update` is the difference from it.
         self._reference: Optional[Dict] = None
+        # Numbers the run's LLM calls and records what each was sent.
+        self._llm_log: Optional[_MessageLog] = None
         # Entry nodes of the parallel branches being run, outermost first.
         self._branch_path: list = []
         self.trace_sinks = list(trace_sinks or [])
@@ -206,7 +208,9 @@ class GraphRunner:
         self.graph_state = dict(invoke_state)
         self._branch_path = []
         self._reference = None
+        self._llm_log = None
         if self.traced:
+            self._llm_log = _MessageLog()
             self.trace = self._new_trace()
             self.trace.start_time = time.time()
             self._reference = _snapshot(self.graph_state)

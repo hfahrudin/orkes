@@ -5,6 +5,7 @@ from functools import wraps
 import time
 from orkes.shared.context import edge_trace_var
 from orkes.graph.schema import FunctionTraceSchema
+from orkes.graph.trace_state import _copy
 
 def orkes_tracable(func):
     """
@@ -26,6 +27,10 @@ def orkes_tracable(func):
     which matters for anything (e.g. the graph runner) that branches on
     `inspect.iscoroutinefunction` to decide whether a function needs to be
     awaited.
+
+    The inputs are copied before the call and the return value after it, so
+    the record shows what went in and came out even if they're changed
+    later (values that can't be copied are recorded as they are).
     """
     def _build_trace(result, args, kwargs, elapsed):
         # Attempt to create the trace object once
@@ -54,11 +59,13 @@ def orkes_tracable(func):
             if not edge_trace:
                 return await func(*args, **kwargs)
 
+            recorded_args = tuple(_copy(a) for a in args)
+            recorded_kwargs = {k: _copy(v) for k, v in kwargs.items()}
             start_time = time.time()
             result = await func(*args, **kwargs)
             elapsed = time.time() - start_time
 
-            function_trace = _build_trace(result, args, kwargs, elapsed)
+            function_trace = _build_trace(_copy(result), recorded_args, recorded_kwargs, elapsed)
 
             if edge_trace.function_traces is None:
                 edge_trace.function_traces = []
@@ -73,11 +80,13 @@ def orkes_tracable(func):
         if not edge_trace:
             return func(*args, **kwargs)
 
+        recorded_args = tuple(_copy(a) for a in args)
+        recorded_kwargs = {k: _copy(v) for k, v in kwargs.items()}
         start_time = time.time()
         result = func(*args, **kwargs)
         elapsed = time.time() - start_time
 
-        function_trace = _build_trace(result, args, kwargs, elapsed)
+        function_trace = _build_trace(_copy(result), recorded_args, recorded_kwargs, elapsed)
 
         if edge_trace.function_traces is None:
             edge_trace.function_traces = []

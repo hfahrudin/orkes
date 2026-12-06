@@ -744,3 +744,44 @@ def test_snapshots_sent_match_the_state_before_each_edge(fake_watcher):
         assert event["state_snapshot"] == state_at(runner.trace, by_number[event["edge_run_number"]])
     merge_event = next(e for e in edges if e["from_node"] == "merge")
     assert merge_event["state_snapshot"]["n"] == 100
+
+
+def test_llm_calls_are_sent_with_every_message(fake_watcher):
+    """Traces record only the messages a call added; contract 1.0 gets each
+    call's full message list, rebuilt by the sink."""
+    from unittest import mock
+    from orkes.services.connectors import LLMFactory
+    from orkes.shared.schema import OrkesMessagesSchema, OrkesMessageSchema
+
+    client = LLMFactory.create_openai(api_key="k")
+
+    class C(TypedDict):
+        convo: object
+        n: int
+
+    def turn(state):
+        state["convo"].messages.append(OrkesMessageSchema(role="user", content=f"turn {state['n']}"))
+        client.send_message(state["convo"])
+        state["convo"].messages.append(OrkesMessageSchema(role="assistant", content="ok"))
+        state["n"] += 1
+        return state
+
+    sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
+    g = OrkesGraph(C, name="chat", trace_sinks=[sink])
+    g.add_node("turn", turn)
+    g.add_edge(g.START, "turn")
+    g.add_conditional_edge("turn", lambda s: "more" if s["n"] < 3 else "done", {"more": "turn", "done": "END"})
+    runner = g.compile()
+
+    response = mock.Mock()
+    response.raise_for_status = lambda: None
+    response.json = lambda: {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+    with mock.patch("orkes.services.connectors.requests.post", return_value=response):
+        runner.run({"convo": OrkesMessagesSchema(messages=[]), "n": 0})
+
+    _validate(fake_watcher.bodies)
+    sent = [call for e in fake_watcher.events() if e["kind"] == "edge" for call in e["llm_traces"]]
+    assert [[m["content"] for m in c["messages"]["messages"]] for c in sent] == [
+        ["turn 0"], ["turn 0", "ok", "turn 1"], ["turn 0", "ok", "turn 1", "ok", "turn 2"]]
+    recorded = [c for e in runner.trace.edges_trace for c in e.llm_traces]
+    assert recorded[2].messages["from_call"] == 2             # the trace itself stays compact

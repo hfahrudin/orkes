@@ -50,6 +50,37 @@ A key feature of the Orkes tracer is its automatic capturing of LLM interactions
 
 This makes it easy to debug agentic behavior and understand why your LLM is making certain decisions.
 
+Each call is numbered within the run (``call_number``), and its record is a
+copy of what was sent at that moment, so appending to the same conversation
+later doesn't change earlier records.
+
+How much of each call's messages is kept is set on the client with
+``trace_messages``, or per call:
+
+.. code-block:: python
+
+   client = LLMFactory.create_anthropic(api_key, trace_messages="new")   # the default
+   client.send_message(messages, trace_messages="full")                  # this call only
+
+- ``"new"`` (default): only the messages added since an earlier call whose
+  messages this call starts with, as ``{"messages": [...], "from_call": n,
+  "keep": k}``. A conversation that grows call by call is stored once
+  instead of again with every call.
+- ``"full"``: every message of every call, as ``{"messages": [...]}``.
+- ``"none"``: only how many messages were sent, ``{"count": n}``, for
+  prompts that shouldn't be stored. This covers the LLM call records only:
+  a conversation you also keep in the graph state is still in the state's
+  trace.
+
+Tools that are the same as an earlier call's are recorded as
+``{"same_as_call": n}``. To see everything a call was sent:
+
+.. code-block:: python
+
+   from orkes.graph import llm_messages_at
+
+   messages = llm_messages_at(runner.trace, 3)   # call 3, every message, as dicts
+
 What a Trace Records
 --------------------
 
