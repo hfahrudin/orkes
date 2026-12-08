@@ -164,13 +164,14 @@ python tests/benchmarks/run_all_benchmarks.py
 
 | Feature                     | Description                                                                                                                                                                       | Status              |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| Pilot: Run Control          | Pause, resume and stop a run from a node or from your own code. Runs halt between nodes, never inside one, and a stopped run ends cleanly with its own status.                      | In design           |
+| Pilot: Run Control          | Pause, resume and stop a run from a node or from your own code. Runs halt between nodes, never inside one, and a stopped run ends cleanly with its own status.                      | In progress         |
 | Pilot: Terminal Helper      | Run a graph interactively in the terminal: resume, stop or inspect state when it pauses; Ctrl+C pauses instead of killing the run.                                                | Planned             |
 | Pilot: Conditions           | Declare pause and stop points on the graph (`interrupt_before`, `interrupt_after`, conditions) instead of in node code.                                                           | Planned             |
 | Pilot: Checkpoints          | Save a paused run and resume it later, in another process.                                                                                                                        | Planned             |
 | Pilot: Watcher Controls     | Pause, stop and resume runs from the Orkes Watcher dashboard.                                                                                                                     | Planned             |
 | Pilot: Human Feedback       | Let a node ask a person a question (text, optional choices, timeout) and continue with the answer, first in the terminal, then from Orkes Watcher.                                | Planned             |
 | Concurrent Branch Execution | Run the branches of a parallel split at the same time, as an opt-in for `arun()`. Today branches run one after another; for concurrent calls, use `asyncio.gather` inside a node. | Under consideration |
+| Fleet                       | Agent-to-agent coordination built on Pilot: many runs working together, passing control and questions between them. Comes after the Pilot features above.                         | Planned             |
 
 ## Documentation
 For more details, visit our [Documentation Page](https://orkes.readthedocs.io/).
