@@ -9,6 +9,11 @@
 State snapshots, prompts and LLM replies are sent as they are, unless `redact`
 changes them. Delivery is best effort: a failed send is logged and dropped,
 never retried, and never affects the run.
+
+Contract 1.0 has no pause and no STOPPED status. A paused run sends what it
+has so far and then nothing until it resumes; the watcher sees it as a run
+that's still going. A stopped run is sent as FINISHED, with `stop_reason` and
+`stop_source` as extra fields.
 """
 import atexit
 import json
@@ -99,6 +104,8 @@ class _Run:
         self.done = threading.Event()  # set once the run_end batch was sent or dropped
         self.warned_full = False
         self.warned_send = False
+        self.parking = False  # paused: set aside in `_paused` once its queue is sent
+        self.dropped = False  # the watcher closed the run (409); nothing more is sent
 
 
 class WatcherSink(TraceSink):
@@ -118,6 +125,13 @@ class WatcherSink(TraceSink):
     run's data to be sent, so short scripts don't exit before it arrives.
     After a 401/403 or an unsupported contract version, the sink logs one
     warning and stops sending for the rest of the process.
+
+    When a run pauses, what it has recorded so far is sent right away, then
+    the run is set aside until it resumes, so the sending thread can stop in
+    the meantime. Watcher marks a run with no new data for
+    `abandon_after_minutes` (30 by default) as failed: if a pause lasts
+    longer, the watcher refuses the rest of the run, and the sink logs one
+    warning and drops it.
     """
 
     def __init__(self, api_key: str, base_url: str, redact: Optional[Callable[[dict], dict]] = None):
@@ -125,6 +139,7 @@ class WatcherSink(TraceSink):
         self.base_url = base_url.rstrip("/")
         self.redact = redact
         self._runs: Dict[str, _Run] = {}
+        self._paused: Dict[str, _Run] = {}  # paused runs with nothing left to send
         self._queued = 0
         self._cond = threading.Condition()
         self._worker: Optional[threading.Thread] = None
@@ -151,6 +166,8 @@ class WatcherSink(TraceSink):
             return
         with self._cond:
             run = self._get_run(trace.run_id, trace.graph_name)
+            if run.dropped:
+                return
             if self._queued >= MAX_QUEUED_EVENTS:
                 if not run.warned_full:
                     run.warned_full = True
@@ -167,23 +184,53 @@ class WatcherSink(TraceSink):
                 self._cond.notify()
         self._ensure_worker()
 
+    def on_run_pause(self, trace: TracesSchema) -> None:
+        if self._disabled:
+            return
+        with self._cond:
+            run = self._runs.get(trace.run_id)
+            if run is None:
+                return
+            run.parking = True
+            self._park_sent()
+            self._cond.notify()  # send what's queued now, not at the next tick
+        self._ensure_worker()
+
+    def on_run_resume(self, trace: TracesSchema) -> None:
+        if self._disabled:
+            return
+        with self._cond:
+            run = self._get_run(trace.run_id, trace.graph_name)
+            run.parking = False
+
     def on_run_end(self, trace: TracesSchema) -> None:
         if self._disabled:
             return
         with self._cond:
             run = self._get_run(trace.run_id, trace.graph_name)
+            run.parking = False
+            if run.dropped:
+                self._runs.pop(run.run_id, None)
+                run.done.set()
+                return
             if run.replay is not None:
                 rest = [self._for_contract_1_0(run, edge, before) for edge, before in run.replay.drain()]
                 run.edges.extend(rest)
                 self._queued += len(rest)
             run.end = {
                 "kind": "run_end",
-                "status": trace.status,
+                # Contract 1.0 has FINISHED and FAILED only; a run_end it
+                # rejects would leave the run open until it's marked abandoned.
+                "status": "FINISHED" if trace.status == "STOPPED" else trace.status,
                 "start_time": trace.start_time,
                 "elapsed_time": trace.elapsed_time,
                 "error": trace.error,
                 "failed_node": trace.failed_node,
             }
+            if trace.status == "STOPPED":
+                run.end.update(stop_reason=trace.stop_reason, stop_source=trace.stop_source)
+            if trace.paused_time:
+                run.end["paused_time"] = trace.paused_time
             self._cond.notify()
         self._ensure_worker()
         run.done.wait(END_WAIT)
@@ -206,10 +253,19 @@ class WatcherSink(TraceSink):
     # --- queue ----------------------------------------------------------------
 
     def _get_run(self, run_id: str, graph_name: str) -> _Run:
+        """The run's queue, brought back if it was set aside while paused."""
         run = self._runs.get(run_id)
         if run is None:
-            run = self._runs[run_id] = _Run(run_id, graph_name)
+            run = self._paused.pop(run_id, None) or _Run(run_id, graph_name)
+            self._runs[run_id] = run
         return run
+
+    def _park_sent(self) -> None:
+        """Sets aside paused runs whose queue has been sent. Caller holds `_cond`."""
+        for run in list(self._runs.values()):
+            if run.parking and run.first is None and not run.edges and run.end is None:
+                del self._runs[run.run_id]
+                self._paused[run.run_id] = run
 
     def _ensure_worker(self) -> None:
         with self._cond:
@@ -240,7 +296,7 @@ class WatcherSink(TraceSink):
         for r in self._runs.values():
             if r.first is not None or len(r.edges) >= FLUSH_EVENTS or (r.end is not None and not r.end_taken):
                 return True
-            if self._closing and r.edges:
+            if (self._closing or r.parking) and r.edges:
                 return True
         return False
 
@@ -294,6 +350,7 @@ class WatcherSink(TraceSink):
                     self._finish(run)
             with self._cond:
                 self._sending = False
+                self._park_sent()
                 if self._closing:
                     self._cond.notify_all()
 
@@ -307,8 +364,9 @@ class WatcherSink(TraceSink):
         logger.warning("Orkes Watcher sink turned off for this process: %s", reason)
         with self._cond:
             self._disabled = True
-            runs = list(self._runs.values())
+            runs = list(self._runs.values()) + list(self._paused.values())
             self._runs.clear()
+            self._paused.clear()
             self._queued = 0
             self._cond.notify_all()
         for run in runs:
@@ -379,7 +437,7 @@ class WatcherSink(TraceSink):
         self._post(session, run, head + ",".join(batch) + "]}")
 
     def _post(self, session, run: _Run, body: str) -> None:
-        if self._disabled:
+        if self._disabled or run.dropped:
             return
         try:
             response = session.post(
@@ -401,6 +459,14 @@ class WatcherSink(TraceSink):
             self._disable(f"the watcher rejected the API key ({code})")
         elif code == 400 and _error_code(response) == "unsupported_contract_version":
             self._disable(f"the watcher doesn't support trace contract {CONTRACT_VERSION}")
+        elif code == 409:
+            # The watcher closed the run, typically after a pause longer than
+            # the project's abandon_after_minutes. Later data would be refused too.
+            run.dropped = True
+            logger.warning(
+                "Orkes Watcher refused more data for run %s (409: %s); the rest of this run is not sent. "
+                "A pause longer than the project's abandon_after_minutes closes the run on the watcher.",
+                run.run_id, response.text[:500])
         elif code >= 500:
             if not run.warned_send:
                 run.warned_send = True

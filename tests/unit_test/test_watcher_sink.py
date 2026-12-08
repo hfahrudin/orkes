@@ -786,3 +786,160 @@ def test_llm_calls_are_sent_with_every_message(fake_watcher):
         ["turn 0"], ["turn 0", "ok", "turn 1"], ["turn 0", "ok", "turn 1", "ok", "turn 2"]]
     recorded = [c for e in runner.trace.edges_trace for c in e.llm_traces]
     assert recorded[2].messages["from_call"] == 2             # the trace itself stays compact
+
+
+# --- Pause, resume and stop on contract 1.0 ------------------------------------
+
+def _sink_threads():
+    return [t for t in threading.enumerate() if t.name == "orkes-watcher-sink"]
+
+
+def _wait_for(check, timeout):
+    deadline = time.time() + timeout
+    while not check() and time.time() < deadline:
+        time.sleep(0.02)
+    return check()
+
+
+def _pausing(sink, name="pausing"):
+    """START -> a -> b -> END; `a` pauses the run."""
+    from orkes.pilot import pause
+
+    def a(s: S):
+        s["n"] += 1
+        pause("check a")
+        return s
+
+    return _linear(sink, name=name, node=a)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_paused_run_sends_what_it_has_then_continues_as_the_same_run(fake_watcher, use_async):
+    sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
+    runner = _pausing(sink)
+    if use_async:
+        asyncio.run(runner.arun({"n": 0, "data": {}}))
+    else:
+        runner.run({"n": 0, "data": {}})
+    assert runner.status == "PAUSED"
+
+    # The edges up to the pause arrive without waiting for the next tick,
+    # and nothing marks the run as ended.
+    assert _wait_for(lambda: len(fake_watcher.events()) == 2, 0.4)
+    assert [e["kind"] for e in fake_watcher.events()] == ["edge", "edge"]
+    # The sending thread doesn't stay alive for a paused run.
+    assert _wait_for(lambda: not _sink_threads(), watcher_module.IDLE_EXIT + 2)
+
+    runner.graph_state["n"] = 10  # an edit while paused
+    if use_async:
+        asyncio.run(runner.aresume())
+    else:
+        runner.resume()
+    assert runner.status == "FINISHED"
+
+    _validate(fake_watcher.bodies)
+    assert {b["run_id"] for b in fake_watcher.bodies} == {runner.run_id}
+    assert sum(1 for b in fake_watcher.bodies if "nodes" in b) == 1
+    events = fake_watcher.events()
+    assert [e["kind"] for e in events] == ["edge", "edge", "edge", "run_end"]
+    assert [e["edge_run_number"] for e in events[:-1]] == [1, 2, 3]
+    assert events[2]["state_snapshot"]["n"] == 10
+    end = events[-1]
+    assert end["status"] == "FINISHED"
+    assert end["paused_time"] == runner.trace.paused_time > 0
+    assert not sink._runs and not sink._paused
+
+
+def test_a_stopped_run_is_sent_as_finished_with_its_reason(fake_watcher):
+    from orkes.pilot import stop
+
+    def a(s: S):
+        s["n"] += 1
+        stop("over budget")
+        return s
+
+    runner = _linear(WatcherSink(api_key="k", base_url=fake_watcher.url), node=a)
+    runner.run({"n": 0, "data": {}})
+    assert runner.status == "STOPPED"
+
+    _validate(fake_watcher.bodies)
+    end = fake_watcher.events()[-1]
+    assert end["kind"] == "run_end"
+    assert end["status"] == "FINISHED"
+    assert end["stop_reason"] == "over budget"
+    assert end["stop_source"] == "node:a"
+    assert end["error"] is None
+    assert "paused_time" not in end
+
+
+def test_a_run_stopped_while_paused_ends_once(fake_watcher):
+    sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
+    runner = _pausing(sink)
+    runner.run({"n": 0, "data": {}})
+    assert _wait_for(lambda: not sink._runs, 1)    # set aside while paused
+    runner.stop("not needed")
+    assert runner.status == "STOPPED"
+
+    _validate(fake_watcher.bodies)
+    events = fake_watcher.events()
+    assert [e["kind"] for e in events] == ["edge", "edge", "run_end"]
+    assert events[-1]["status"] == "FINISHED"
+    assert (events[-1]["stop_reason"], events[-1]["stop_source"]) == ("not needed", "external")
+    assert not sink._runs and not sink._paused
+
+
+def test_a_run_closed_by_the_watcher_during_a_long_pause_is_dropped(fake_watcher, caplog):
+    """On contract 1.0 the watcher marks a run with no data for
+    abandon_after_minutes as failed, and refuses anything after it."""
+    sink = WatcherSink(api_key="k", base_url=fake_watcher.url)
+    runner = _pausing(sink)
+    runner.run({"n": 0, "data": {}})
+    assert _wait_for(lambda: len(fake_watcher.events()) == 2, 1)
+    fake_watcher.ingest_status = 409
+    fake_watcher.ingest_body = {"detail": "Run is already failed"}
+
+    with caplog.at_level(logging.WARNING, logger="orkes.watcher"):
+        runner.resume()
+    assert runner.status == "FINISHED"
+    refused = [r for r in caplog.records if "refused more data" in r.message]
+    assert len(refused) == 1
+    # One refused batch; the run_end that followed it was not sent.
+    assert len(fake_watcher.posts) == 3
+    assert not sink._runs and not sink._paused
+
+    # Other runs are unaffected.
+    fake_watcher.ingest_status = 202
+    other = _linear(sink)
+    other.run({"n": 0, "data": {}})
+    assert [e["kind"] for e in fake_watcher.events(other.run_id)] == ["edge", "edge", "edge", "run_end"]
+
+
+def test_exit_while_paused_sends_the_edges_without_run_end(fake_watcher):
+    """The watcher later marks the run abandoned."""
+    script = textwrap.dedent(f"""
+        from typing import TypedDict
+        from orkes.graph.core import OrkesGraph
+        from orkes.exporters.watcher import WatcherSink
+        from orkes.pilot import pause
+
+        class S(TypedDict):
+            n: int
+
+        def a(s: S):
+            s["n"] += 1
+            pause("wait")
+            return s
+
+        g = OrkesGraph(S, name="script", trace_sinks=[WatcherSink("k", "{fake_watcher.url}")])
+        g.add_node("a", a)
+        g.add_node("b", lambda s: s)
+        g.add_edge(g.START, "a")
+        g.add_edge("a", "b")
+        g.add_edge("b", g.END)
+        runner = g.compile()
+        runner.run({{"n": 0}})
+        assert runner.status == "PAUSED"
+    """)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+    events = fake_watcher.events()
+    assert [(e["kind"], e["edge_run_number"]) for e in events] == [("edge", 1), ("edge", 2)]
