@@ -204,6 +204,25 @@
             display: none;
             padding-top: 5px;
         }
+
+        /* Step navigator */
+        .step-nav { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #ddd; }
+        .step-nav span { min-width: 64px; text-align: center; }
+
+        /* State and changes */
+        .section-title { font-weight: 700; color: #555; font-size: 0.95em; text-transform: uppercase; margin: 10px 0 4px; }
+        .hint { color: #888; font-weight: normal; text-transform: none; font-size: 0.9em; margin-left: 6px; }
+        .empty { color: #888; font-style: italic; font-size: 0.9em; }
+        .change { margin-bottom: 6px; }
+        .change pre.json-box { max-height: 240px; overflow: auto; }
+        .change-head { font-family: monospace; font-size: 0.95em; margin-bottom: 2px; }
+        .op { display: inline-block; min-width: 52px; padding: 0 4px; margin-right: 6px; border-radius: 3px;
+              font-size: 0.85em; text-align: center; color: #fff; }
+        .op-set { background: #1c7ed6; }
+        .op-append { background: #2f9e44; }
+        .op-remove { background: #e03131; }
+        .edit-note { background: #fff9db; border: 1px solid #ffe066; border-radius: 4px; padding: 6px 8px; margin: 6px 0; }
+        .state-key { text-transform: none; font-family: monospace; }
     </style>
 </head>
 <body>
@@ -220,11 +239,16 @@
                 <span>Inspector</span>
             </div>
             <div class="header-controls">
+                <div class="step-nav">
+                    <button class="min-btn" onclick="moveStep(-1)" title="Previous step (&larr;)">&lsaquo;</button>
+                    <span id="step-pos"></span>
+                    <button class="min-btn" onclick="moveStep(1)" title="Next step (&rarr;)">&rsaquo;</button>
+                </div>
                 <button class="min-btn" onclick="toggleMinimize()" title="Minimize/Maximize">&minus;</button>
             </div>
         </div>
         <div id="inspector-content-wrapper">
-            <div id="content">Click a Node or an Edge to view details.</div>
+            <div id="content">Click a node or an edge to view details, or step through the run with &larr; and &rarr;.</div>
         </div>
     </div>
     
@@ -263,7 +287,87 @@
     <script type="text/javascript">
         const nodes = new vis.DataSet(JSON_NODES);
         const edges = new vis.DataSet(JSON_EDGES);
+        const REPLAY = JSON_REPLAY;
         const container = document.getElementById('mynetwork');
+
+        // --- replay: the same rebuild as orkes.graph.state_at() ---
+        // Steps in the order they started (a parallel edge is recorded after its branches).
+        const ORDER = REPLAY.edges.map((e, i) => i).sort((a, b) => (REPLAY.edges[a].n - REPLAY.edges[b].n) || (a - b));
+
+        // Applies a recorded change. Lists the replay made itself (`owned`)
+        // are appended to in place; any other list is copied first, so the
+        // recorded values are never changed.
+        function applyUpdate(state, update, owned) {
+            if (!update) return;
+            for (const key of update.remove || []) delete state[key];
+            for (const [key, value] of Object.entries(update.set || {})) state[key] = value;
+            for (const [key, tail] of Object.entries(update.append || {})) {
+                let list = state[key];
+                if (!owned.has(list)) {
+                    list = Array.isArray(list) ? list.slice() : [];
+                    owned.add(list);
+                    state[key] = list;
+                }
+                for (const item of tail) list.push(item);
+            }
+        }
+
+        // The state before step `index` (its branch's own state for a branch
+        // step) and the edits made while paused just before it. With
+        // index == REPLAY.edges.length, the state at the end of the run.
+        // States are objects without a prototype, so any key, "__proto__"
+        // included, is an ordinary key.
+        function copyState(state) {
+            return Object.assign(Object.create(null), state);
+        }
+
+        function stateBefore(index) {
+            const states = Object.create(null);
+            const owned = Object.create(null);
+            states[""] = copyState(REPLAY.initial_state);
+            owned[""] = new Set();
+            const pauses = REPLAY.pauses;
+            let nextPause = 0;
+            function applyEdits(beforeNumber) {
+                const applied = [];
+                while (nextPause < pauses.length) {
+                    const p = pauses[nextPause];
+                    if (!p.ignored) {
+                        if (p.after_edge === null || p.after_edge === undefined) break;  // not taken effect yet
+                        if (p.after_edge >= beforeNumber) break;
+                        applyUpdate(states[""], p.state_edit, owned[""]);
+                        applied.push(p);
+                    }
+                    nextPause++;
+                }
+                return applied;
+            }
+            for (const i of ORDER) {
+                const edge = REPLAY.edges[i];
+                const edits = applyEdits(edge.n);
+                const path = edge.branch || "";
+                if (!(path in states)) {
+                    const cut = path.lastIndexOf("/");
+                    const parent = cut < 0 ? "" : path.slice(0, cut);
+                    const from = parent in states ? parent : "";
+                    states[path] = copyState(states[from]);
+                    owned[path] = new Set();
+                    owned[from].clear();  // its lists are now shared with the branch
+                }
+                if (i === index) return { state: copyState(states[path]), edits };
+                applyUpdate(states[path], edge.update, owned[path]);
+                if (edge.type === "__parallel__") {
+                    // A new fork from this path: its branches start fresh.
+                    const prefix = path ? path + "/" : "";
+                    for (const key of Object.keys(states)) {
+                        if (key && key !== path && key.startsWith(prefix)) { delete states[key]; delete owned[key]; }
+                    }
+                }
+            }
+            applyEdits(Infinity);
+            return { state: copyState(states[""]), edits: [] };
+        }
+        // --- end replay ---
 
         // Escapes trace values before they're inserted as HTML.
         function esc(value) {
@@ -336,27 +440,150 @@
             }
         }
 
-        network.on("click", function (params) {
-            if (isMinimized) toggleMinimize(); // Auto-expand on click if minimized
-            
-            let html = "";
-            let targetData = null;
-
-            if (params.nodes.length > 0) {
-                targetData = nodes.get(params.nodes[0]);
-                html = `<div class="card node-card"><h4>${esc(targetData.label)}</h4>`;
-            } else if (params.edges.length > 0) {
-                targetData = edges.get(params.edges[0]);
-                html = `<div class="card edge-card"><h4>Edge</h4>`;
+        // Values shown on demand: a state can hold a long conversation, so a
+        // value is only turned into HTML when its row is opened.
+        let lazyValues = [];
+        function toggleLazy(header, ref) {
+            const content = header.nextElementSibling;
+            if (!content.dataset.filled) {
+                content.innerHTML = `<pre class="json-box">${esc(JSON.stringify(lazyValues[ref], null, 2))}</pre>`;
+                content.dataset.filled = "1";
             }
+            toggleCollapse(header);
+        }
 
-            if (targetData) {
-                const singleLevelCollapsible = ['state_snapshot'];
+        function humanSize(bytes) {
+            if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+            if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+            return bytes + " bytes";
+        }
 
-                html += '<div>'; // Wrapper for all prop-rows
+        function describe(value) {
+            if (value && typeof value === 'object' && value._truncated === true) {
+                return `truncated ${esc(value.type)}, ${humanSize(value.size)}`;
+            }
+            if (Array.isArray(value)) return `list, ${value.length} item${value.length === 1 ? '' : 's'}`;
+            if (value && typeof value === 'object') {
+                const n = Object.keys(value).length;
+                return `dict, ${n} key${n === 1 ? '' : 's'}`;
+            }
+            if (typeof value === 'string') {
+                return value.length <= 40 ? esc(JSON.stringify(value)) : `str, ${value.length} chars`;
+            }
+            return esc(JSON.stringify(value));
+        }
+
+        // One collapsible row per key; values render when opened.
+        function stateView(state) {
+            const keys = Object.keys(state || {});
+            if (keys.length === 0) return '<div class="empty">Empty</div>';
+            return keys.map(key => {
+                const ref = lazyValues.push(state[key]) - 1;
+                return `<div class="prop-row"><div class="key collapsible state-key" onclick="toggleLazy(this, ${ref})">${esc(key)}<span class="hint">${describe(state[key])}</span></div><div class="value collapsible-content"></div></div>`;
+            }).join('');
+        }
+
+        // A recorded change (`state_update` or a pause's `state_edit`), shown open.
+        function changeView(update, nothing) {
+            const rows = [];
+            for (const [key, value] of Object.entries((update && update.set) || {})) {
+                rows.push(`<div class="change"><div class="change-head"><span class="op op-set">set</span>${esc(key)}<span class="hint">${describe(value)}</span></div><pre class="json-box">${esc(JSON.stringify(value, null, 2))}</pre></div>`);
+            }
+            for (const [key, tail] of Object.entries((update && update.append) || {})) {
+                rows.push(`<div class="change"><div class="change-head"><span class="op op-append">append</span>${esc(key)}<span class="hint">+${tail.length} item${tail.length === 1 ? '' : 's'}</span></div><pre class="json-box">${esc(JSON.stringify(tail, null, 2))}</pre></div>`);
+            }
+            for (const key of (update && update.remove) || []) {
+                rows.push(`<div class="change"><div class="change-head"><span class="op op-remove">remove</span>${esc(key)}</div></div>`);
+            }
+            return rows.length ? rows.join('') : `<div class="empty">${nothing}</div>`;
+        }
+
+        // Step navigation: position in ORDER, kept in step with clicks on edges.
+        let stepPos = -1;
+        function updateStepPos() {
+            document.getElementById('step-pos').textContent =
+                ORDER.length ? `${stepPos < 0 ? '–' : stepPos + 1} / ${ORDER.length}` : 'no steps';
+        }
+        function moveStep(delta) {
+            if (!ORDER.length) return;
+            stepPos = stepPos < 0 ? (delta > 0 ? 0 : ORDER.length - 1)
+                                  : Math.min(ORDER.length - 1, Math.max(0, stepPos + delta));
+            const index = ORDER[stepPos];
+            const ids = edges.getIds({ filter: e => e.trace_index === index });
+            network.selectEdges(ids);
+            if (ids.length) showEdge(edges.get(ids[0]));
+        }
+        document.addEventListener('keydown', e => {
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+            if (e.key === 'ArrowRight') moveStep(1);
+            if (e.key === 'ArrowLeft') moveStep(-1);
+        });
+        updateStepPos();
+
+        function render(html) {
+            if (isMinimized) toggleMinimize(); // Auto-expand if minimized
+            document.getElementById('content').innerHTML = html;
+        }
+
+        const LEGACY_NOTE = '<div class="empty">Not recorded: this trace was saved by an older orkes, before steps recorded their changes.</div>';
+
+        function showNode(node) {
+            lazyValues = [];
+            let html = `<div class="card node-card"><h4>${esc(node.label)}</h4>`;
+            if (node.node_type === 'start_node') {
+                html += `<div class="section-title">Initial state</div>${REPLAY.legacy ? LEGACY_NOTE : stateView(REPLAY.initial_state)}`;
+            } else if (node.node_type === 'end_node') {
+                const final = REPLAY.final_state || (REPLAY.legacy ? null : stateBefore(REPLAY.edges.length).state);
+                html += `<div class="section-title">Final state</div>${final ? stateView(final) : LEGACY_NOTE}`;
+            }
+            render(html + propRows(node) + '</div>');
+        }
+
+        function showEdge(edge) {
+            lazyValues = [];
+            const index = edge.trace_index;
+            stepPos = ORDER.indexOf(index);
+            updateStepPos();
+            const step = REPLAY.edges[index];
+            if (REPLAY.legacy) {
+                // An older trace: each step kept a full copy of the state before it.
+                let html = `<div class="card edge-card"><h4>Step ${esc(REPLAY.edges[index].n)}: ${esc(edge.from)} &rarr; ${esc(edge.targets.join(', '))}</h4>`;
+                html += `<div class="section-title">What ${esc(edge.from)} changed</div>${LEGACY_NOTE}`;
+                html += `<div class="section-title">State before ${esc(edge.from)}</div>${stateView(edge.state_snapshot)}`;
+                render(html + propRows(edge) + '</div>');
+                return;
+            }
+            const before = stateBefore(index);
+            let html = `<div class="card edge-card"><h4>Step ${esc(step.n)}: ${esc(edge.from)} &rarr; ${esc(edge.targets.join(', '))}</h4>`;
+            if (step.branch) html += `<div class="hint" style="margin:0 0 6px">in branch ${esc(step.branch)}</div>`;
+            for (const pause of before.edits) {
+                const by = esc(pause.source || 'unknown') + (pause.reason == null ? '' : ` (${esc(JSON.stringify(pause.reason))})`);
+                html += `<div class="edit-note"><div class="section-title" style="margin-top:0">Paused before this step</div><div class="hint" style="margin:0 0 4px">by ${by}</div>`;
+                if (pause.state_edit && Object.keys(pause.state_edit).length) {
+                    html += `<div class="hint" style="margin:0 0 4px">State edited while paused:</div>${changeView(pause.state_edit, '')}`;
+                }
+                html += '</div>';
+            }
+            html += `<div class="section-title">What ${esc(edge.from)} changed</div>${changeView(step.update, 'Nothing changed')}`;
+            html += `<div class="section-title">State before ${esc(edge.from)}</div>${stateView(before.state)}`;
+            render(html + propRows(edge) + '</div>');
+        }
+
+        network.on("click", function (params) {
+            if (params.nodes.length > 0) {
+                showNode(nodes.get(params.nodes[0]));
+            } else if (params.edges.length > 0) {
+                showEdge(edges.get(params.edges[0]));
+            }
+        });
+
+        // The remaining fields of a node or edge.
+        function propRows(targetData) {
+                let html = '<div class="section-title">Details</div><div>'; // Wrapper for all prop-rows
 
                 for (let key in targetData) {
-                    if (['id', 'from', 'to', 'shape', 'color', 'label', 'x', 'y', 'dashes', 'width', 'node_name'].includes(key)) continue;
+                    if (['id', 'from', 'to', 'shape', 'color', 'label', 'x', 'y', 'dashes', 'width', 'node_name',
+                         'node_type', 'trace_index', 'targets', 'borderRadius', 'state_snapshot'].includes(key)) continue;
                     
                     let val = targetData[key];
                     html += '<div class="prop-row">';
@@ -403,30 +630,18 @@
                             html += `<div class="key collapsible" onclick="toggleCollapse(this)">${key}</div>`;
                             // Content that shows up when expanded
                             html += `<div class="value collapsible-content">`;
-                            if (key === 'llm_traces' ){
-                                place_holder = 'No LLM Traced'
-                            } else{
-                                place_holder = 'No Function Traced'
-
-                            }
+                            const place_holder = key === 'llm_traces' ? 'No LLM Traced' : 'No Function Traced';
                             html += `<div class="llm-trace-card" style="padding: 10px; color: #888; font-style: italic;">${place_holder}</div>`;
                             html += `</div>`;
                         }
-                    } else if (singleLevelCollapsible.includes(key) && typeof val === 'object' && val !== null && (!Array.isArray(val) || val.length > 0)) {
-                        html += `<div class="key collapsible" onclick="toggleCollapse(this)">${key}</div>`;
-                        html += `<div class="value collapsible-content">`;
-                        html += `<pre class="json-box">${esc(JSON.stringify(val, null, 2))}</pre>`;
-                        html += `</div>`;
                     } else {
                         let display = (typeof val === 'object' && val !== null) ? `<pre class="json-box">${esc(JSON.stringify(val, null, 2))}</pre>` : esc(val);
                         html += `<span class="key">${esc(key)}:</span><div class="value">${display}</div>`;
                     }
                     html += '</div>';
                 }
-                html += '</div>'; // close wrapper
-                document.getElementById('content').innerHTML = html + '</div>';
-            }
-        });
+                return html + '</div>'; // close wrapper
+        }
 
         // Drag Logic
         dragElement(document.getElementById("inspector"));

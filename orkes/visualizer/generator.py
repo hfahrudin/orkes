@@ -166,7 +166,8 @@ class TraceInspector:
                 "label": node_label,
                 "shape": shape,
                 "color": color,
-                "borderRadius": 4, 
+                "borderRadius": 4,
+                "node_type": node_type,
             }
             node_data.update(nt)
             nodes.append(node_data)
@@ -175,6 +176,10 @@ class TraceInspector:
     def _process_edges(self, edges_trace: List[Dict]) -> List[Dict]:
         """Transforms raw edge traces into the format expected by Vis.js.
 
+        Each edge keeps `trace_index`, its position in `edges_trace`, which
+        the page uses to find its recorded change and rebuild the state
+        before it. A parallel edge becomes one Vis.js edge per target.
+
         Args:
             edges_trace (List[Dict]): A list of edge traces.
 
@@ -182,45 +187,64 @@ class TraceInspector:
             List[Dict]: A list of edges in Vis.js format.
         """
         edges = []
-        for edge_trace in edges_trace:
+        for index, edge_trace in enumerate(edges_trace):
             et = edge_trace.copy()
-            edge_meta = et.pop('meta', {})
-            edge_type = edge_meta.get('type', 'forward_edge')
+            et.pop('state_update', None)  # sent once, in the replay data
+            edge_meta = dict(et.pop('meta', None) or {})
+            edge_type = edge_meta.pop('type', 'forward_edge')
+            et.update(edge_meta)  # branch, aggregation_node
 
             dashes: Union[bool, List[int]] = False
-            width = 0.5 # Revert to default width
-            
+            width = 0.5
+
             if edge_type == 'conditional_edge':
-                dashes = [5, 3] # More prominent dashes
-            
+                dashes = [5, 3]
+
             et["elapsed"] = format_elapsed_time(et["elapsed"])
 
             from_node = et.pop('from_node')
             to_nodes = et.pop('to_node')
-            
-            # Handle parallel edges where to_nodes is a list
+            targets = to_nodes if isinstance(to_nodes, list) else [to_nodes]
             if isinstance(to_nodes, list):
-                for to_node in to_nodes:
-                    edge_data = {
-                        "from": from_node,
-                        "to": to_node,
-                        "label": f"{et.get('edge_run_number', '')}",
-                        "dashes": [10, 5, 2, 5], # Distinct dot-dash pattern
-                        "width": width # Default width
-                    }
-                    edge_data.update(et)
-                    edges.append(edge_data)
-            else: # Standard forward or conditional edge
+                dashes = [10, 5, 2, 5]  # parallel: dot-dash
+
+            for j, to_node in enumerate(targets):
                 edge_data = {
+                    "id": f"s{index}" if j == 0 else f"s{index}.{j}",
                     "from": from_node,
-                    "to": to_nodes,
+                    "to": to_node,
                     "label": f"{et.get('edge_run_number', '')}",
                     "dashes": dashes,
-                    "width": width
+                    "width": width,
+                    "trace_index": index,
+                    "targets": targets,
                 }
                 edge_data.update(et)
                 edges.append(edge_data)
         return edges
+
+    @staticmethod
+    def _replay_data(data: Dict) -> Dict:
+        """What the page needs to rebuild the state before any step, the same
+        way `orkes.graph.state_at()` does: the initial state, each step's
+        change, and edits made while paused."""
+        edges = data.get("edges_trace", [])
+        return {
+            # Saved before steps recorded their changes: edges carry state_snapshot instead.
+            "legacy": "initial_state" not in data and any("state_snapshot" in e for e in edges),
+            "initial_state": data.get("initial_state") or {},
+            "final_state": data.get("final_state"),
+            "pauses": data.get("pauses") or [],
+            "edges": [
+                {
+                    "n": edge.get("edge_run_number") or 0,
+                    "branch": (edge.get("meta") or {}).get("branch", ""),
+                    "type": edge.get("edge_type"),
+                    "update": edge.get("state_update") or {},
+                }
+                for edge in edges
+            ],
+        }
 
     def generate_html(self, trace_data: Union[str, Dict]) -> str:
         """Generates the HTML content for the visualization.
@@ -265,6 +289,7 @@ class TraceInspector:
         replacements = {
             "JSON_NODES": _json_for_script(nodes),
             "JSON_EDGES": _json_for_script(edges),
+            "JSON_REPLAY": _json_for_script(self._replay_data(data)),
             "TITLE_CARD_CONTENT": title_card_content,
         }
         return re.sub(
